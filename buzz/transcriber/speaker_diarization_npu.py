@@ -71,14 +71,26 @@ ASSET_SUBDIR = "speaker-id-npu"
 ASSET_FILES = ("segmentation.bin", "segmentation.metadata.json",
                "titanet.onnx", "titanet.bin", "msdd.onnx", "msdd.bin")
 
-# Registry row for the trio bundle (titanet + MSDD are our AI Hub v73
-# compiles — universal: v73 contexts run on both chipsets — plus the
-# Qualcomm prebuilt v73 segmentation), same pinning as WHISPER_NPU_ASSETS,
-# served from the fork's npu-assets release.
-SPEAKER_ID_NPU_ASSET = {
-    "file": "speaker-id-npu-qairt250.zip",
-    "sha256": "df903665af1b1508b294eeeb508a91aec3b7201d447d03638ab9327b9a759141",
-    "zip_bytes": 102169074,
+# Registry rows for the trio bundle, one per chipset — native context per
+# zip (x2-elite = our v81 compiles titanet j5788x7vp / MSDD jp422dzqg plus
+# the Qualcomm v81 prebuilt segmentation; x-elite = the 2026-11-23 v73
+# cloud compiles plus the v73 prebuilt segmentation). The app's
+# speaker-id-npu/ dir stays single: the chipset only picks WHICH zip
+# downloads or gets copied in. Same {file, sha256, zip_bytes} pinning as
+# WHISPER_NPU_ASSETS, served from the fork's npu-assets release. This
+# chipset-specific packaging is temporary — the long-term aim is hosting
+# these blobs on Hugging Face.
+SPEAKER_ID_NPU_ASSETS = {
+    "x2-elite": {
+        "file": "speaker-id-npu-x2-elite-qairt250.zip",
+        "sha256": "16bd7bfa38522405b938b392e93b71b38ea9d90b1fd78b444858b4841636ce2a",
+        "zip_bytes": 109853171,
+    },
+    "x-elite": {
+        "file": "speaker-id-npu-x-elite-qairt250.zip",
+        "sha256": "b4f60ec087a730901be1b6062dde57d6f352f3a88b993a61d8b350b40b17905b",
+        "zip_bytes": 102169071,
+    },
 }
 
 _ASSETS_CHECKED = False
@@ -119,30 +131,31 @@ def is_available() -> bool:
 def _ensure_assets() -> bool:
     """Download-on-first-use for the trio bundle (no-op when the six files
     are present). Only attempts on a supported chipset with the NPU
-    diarizer enabled; failures return False and callers treat the NPU path
-    as unavailable."""
+    diarizer enabled, downloading the detected chipset's zip row; failures
+    return False and callers treat the NPU path as unavailable."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
         from buzz.npu_capability import detected_chipset
-        if detected_chipset() not in ("x2-elite", "x-elite"):
+        chipset = detected_chipset()
+        if chipset not in SPEAKER_ID_NPU_ASSETS:
             return False
     except Exception:
         return False
     if all((assets_dir() / f).is_file() for f in ASSET_FILES):
         return True
+    asset = SPEAKER_ID_NPU_ASSETS[chipset]
     try:
         from buzz.model_loader import (download_npu_asset_zip,
                                        extract_npu_asset_zip, npu_asset_url)
 
         d = assets_dir()
         os.makedirs(d.parent, exist_ok=True)
-        zip_path = str(d.parent / SPEAKER_ID_NPU_ASSET["file"])
+        zip_path = str(d.parent / asset["file"])
         if not os.path.isfile(zip_path):
             if not download_npu_asset_zip(
-                    npu_asset_url(SPEAKER_ID_NPU_ASSET["file"]), zip_path,
-                    SPEAKER_ID_NPU_ASSET["sha256"],
-                    SPEAKER_ID_NPU_ASSET["zip_bytes"]):
+                    npu_asset_url(asset["file"]), zip_path,
+                    asset["sha256"], asset["zip_bytes"]):
                 return False
         if not extract_npu_asset_zip(zip_path, str(d)):
             return False

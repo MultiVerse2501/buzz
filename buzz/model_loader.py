@@ -159,13 +159,13 @@ WHISPER_NPU_ASSET_FILES = (
     "encoder.onnx", "encoder.bin", "decoder.onnx", "decoder.bin", "metadata.json",
 )
 
-# --- NPU asset bundles the fork distributes itself (buzz-npu-assets repo) ---
+# --- NPU asset bundles the fork distributes itself (QNN-ASR-add-on repo) ---
 # Base URL of the GitHub Releases "npu-assets-vN" tag; the per-asset rows
 # live next to their consumers (whisper_npu.py, speaker_diarization_npu.py)
 # with the same {file, sha256, zip_bytes} pinning as WHISPER_NPU_ASSETS.
 # BUZZ_NPU_ASSETS_BASE repoints the base for staging/tests.
 NPU_ASSETS_BASE = (
-    "https://github.com/MultiVerse2501/buzz-npu-assets/releases/download"
+    "https://github.com/MultiVerse2501/QNN-ASR-add-on/releases/download"
     "/npu-assets-v1"
 )
 
