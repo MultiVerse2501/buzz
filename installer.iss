@@ -9,7 +9,10 @@
 #define AppRegKey "Software\Buzz"
 
 #define VersionFile FileRead(FileOpen("buzz\__version__.py"))
-#define AppVersion Copy(VersionFile, Pos('VERSION = "', VersionFile) + 11, 5)
+#define VerStart Pos('VERSION = "', VersionFile) + 11
+; Version string up to the closing quote (len>5 for pre-releases, e.g.
+; "1.4.6-alpha.1" — the old fixed 5-char Copy only handled x.y.z).
+#define AppVersion Copy(VersionFile, VerStart, RPos('"', VersionFile) - VerStart)
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
