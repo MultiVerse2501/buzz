@@ -19,6 +19,7 @@ Options:
         Print this message and exit.
 """
 import getopt
+import os
 import sys
 import polib
 
@@ -34,6 +35,11 @@ def usage(ecode, msg=""):
 
 
 def make(filename, outfile):
+    # polib's save_as_mofile(None) defaults to the LOADED file's path —
+    # i.e. it would overwrite the source .po with binary .mo content.
+    # Default beside the input instead (same behavior as GNU msgfmt).
+    if outfile is None:
+        outfile = os.path.splitext(filename)[0] + ".mo"
     po = polib.pofile(filename)
     po.save_as_mofile(outfile)
 
