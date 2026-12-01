@@ -42,31 +42,29 @@ def test_nemotron_is_available_checks_required_files(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("variant", "env_dir", "env_cpu"),
+    ("variant", "env_dir", "env_cold"),
     [
-        ("v2", "BUZZ_SORTFORMER_V2_NPU_DIR", "BUZZ_SORTFORMER_V2_CPU_ONNX"),
-        ("v2.1", "BUZZ_SORTFORMER_V21_NPU_DIR", "BUZZ_SORTFORMER_V21_CPU_ONNX"),
+        ("v2", "BUZZ_SORTFORMER_V2_NPU_DIR", "BUZZ_SORTFORMER_V2_COLDSTART_DIR"),
+        ("v2.1", "BUZZ_SORTFORMER_V21_NPU_DIR", "BUZZ_SORTFORMER_V21_COLDSTART_DIR"),
     ],
 )
 def test_sortformer_is_available_checks_required_files(
-    monkeypatch, tmp_path, variant, env_dir, env_cpu
+    monkeypatch, tmp_path, variant, env_dir, env_cold
 ):
     monkeypatch.setenv("BUZZ_DIARIZER_NPU", "1")
     sf_dir = tmp_path / f"sf-{variant}"
     sf_dir.mkdir()
-    tt_dir = tmp_path / "msdd"
-    tt_dir.mkdir()
-    cpu_onnx = tmp_path / f"cpu-{variant}.onnx"
+    cold_dir = tmp_path / f"cold-{variant}"
+    cold_dir.mkdir()
 
     monkeypatch.setenv(env_dir, str(sf_dir))
-    monkeypatch.setenv(env_cpu, str(cpu_onnx))
-    monkeypatch.setenv("BUZZ_SPEAKER_ID_NPU_DIR", str(tt_dir))
+    monkeypatch.setenv(env_cold, str(cold_dir))
     monkeypatch.setattr("buzz.npu_capability.detected_chipset", lambda: "x2-elite")
 
     assert not diarizer_sortformer_npu.is_available(variant)
     (sf_dir / "model.onnx").write_bytes(b"stub")
     (sf_dir / "model.bin").write_bytes(b"stub")
-    cpu_onnx.write_bytes(b"stub")
-    (tt_dir / "titanet.onnx").write_bytes(b"stub")
-    (tt_dir / "titanet.bin").write_bytes(b"stub")
+    assert not diarizer_sortformer_npu.is_available(variant)
+    (cold_dir / "model.onnx").write_bytes(b"stub")
+    (cold_dir / "model.bin").write_bytes(b"stub")
     assert diarizer_sortformer_npu.is_available(variant)

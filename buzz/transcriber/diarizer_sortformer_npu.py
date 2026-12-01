@@ -1,23 +1,26 @@
-"""NPU speaker diarization via Sortformer v2 (CC-BY-4.0) and v2.1 (NVIDIA Open
-Model License), <=4 speakers.
+"""Full-NPU speaker diarization via Sortformer v2 (CC-BY-4.0) and v2.1 (NVIDIA
+Open Model License), <=4 speakers.
 
-Matches upstream NeMo Sortformer's native streaming behavior directly on the
-4 output speaker slots (no Titanet, no external clustering, k <= 4 guaranteed):
-  - Chunks 0..2 (~30 s warm-up): dynamic CPU ONNX builds initial spkcache + fifo.
-  - Chunks 3+: compiled `chunk-992` QNN context runs on the Snapdragon HTP.
+Runs 100% on the Snapdragon HTP (no CPU ONNX warm-up model, no Titanet, no
+external clustering, k <= 4 guaranteed):
+  - Cold-start (first <= 29.76 s / 2976 mel frames): one call to the compiled
+    `coldstart-2976` QNN context populates `spkcache` (188) and `fifo` (124).
+  - Steady-state (chunks 3+): compiled `chunk-992` QNN context runs on the HTP.
   - Host-side Arrival-Order Speaker Cache (pure NumPy port of NeMo's
     SortformerModules compression) maintains consistent speaker-slot identities
     across chunks using `spkcache_fifo_chunk_preds` and `chunk_pre_encode_embs`.
-  - Direct 4-slot thresholding (`onset=0.5`, `offset=0.5`), matching upstream.
+  - Direct 4-slot thresholding (`onset = offset = 0.35`).
 
 Assets live in `<model_root>/speaker-id-sortformer-v2-npu/` (env override
 `BUZZ_SORTFORMER_V2_NPU_DIR`) or `<model_root>/speaker-id-sortformer-v21-npu/`
 (env override `BUZZ_SORTFORMER_V21_NPU_DIR`):
 
-  model.onnx / model.bin   compiled chunk-992 QNN EPContext pair
-  dynamic.onnx             dynamic CPU ONNX for 3-chunk warm-up (or env
-                           BUZZ_SORTFORMER_V2_CPU_ONNX /
-                           BUZZ_SORTFORMER_V21_CPU_ONNX)
+  model.onnx / model.bin          compiled chunk-992 QNN EPContext pair
+  coldstart.onnx / coldstart.bin  compiled coldstart-2976 QNN EPContext pair
+                                  (or separate dir via
+                                   BUZZ_SORTFORMER_V2_COLDSTART_DIR /
+                                   BUZZ_SORTFORMER_V21_COLDSTART_DIR containing
+                                   model.onnx + model.bin)
 """
 
 import logging
@@ -35,9 +38,10 @@ FIFO_LEN = 124
 SPKCACHE_LEN = 188
 SUBSAMPLING = 8
 CHUNK_MEL = CHUNK_LEN * SUBSAMPLING  # 992
+COLDSTART_CHUNKS = 3
+COLDSTART_MEL = COLDSTART_CHUNKS * CHUNK_MEL  # 2976
 EMB_DIM = 512
 N_SPK = 4
-WARMUP_CHUNKS = 3
 
 # NeMo SortformerModules Arrival-Order Speaker Cache parameters
 SPKCACHE_SIL_FRAMES_PER_SPK = 3
@@ -59,14 +63,12 @@ _VARIANT_CFG = {
     "v2": {
         "subdir": "speaker-id-sortformer-v2-npu",
         "env_dir": "BUZZ_SORTFORMER_V2_NPU_DIR",
-        "env_cpu": "BUZZ_SORTFORMER_V2_CPU_ONNX",
-        "default_cpu_names": ("dynamic.onnx", "diar_streaming_sortformer_4spk-v2.onnx"),
+        "env_coldstart": "BUZZ_SORTFORMER_V2_COLDSTART_DIR",
     },
     "v2.1": {
         "subdir": "speaker-id-sortformer-v21-npu",
         "env_dir": "BUZZ_SORTFORMER_V21_NPU_DIR",
-        "env_cpu": "BUZZ_SORTFORMER_V21_CPU_ONNX",
-        "default_cpu_names": ("dynamic.onnx", "diar_streaming_sortformer_4spk-v2.1.onnx"),
+        "env_coldstart": "BUZZ_SORTFORMER_V21_COLDSTART_DIR",
     },
 }
 
@@ -86,16 +88,19 @@ def assets_dir(variant: str = "v2") -> Path:
     return _model_root() / cfg["subdir"]
 
 
-def _cpu_onnx_path(variant: str = "v2") -> Path | None:
+def _coldstart_onnx_path(variant: str = "v2") -> Path | None:
     cfg = _VARIANT_CFG[variant]
-    override = os.getenv(cfg["env_cpu"])
-    if override and Path(override).is_file():
-        return Path(override)
+    override = os.getenv(cfg["env_coldstart"])
+    if override:
+        cd = Path(override)
+        if (cd / "model.onnx").is_file() and (cd / "model.bin").is_file():
+            return cd / "model.onnx"
+        if (cd / "coldstart.onnx").is_file() and (cd / "coldstart.bin").is_file():
+            return cd / "coldstart.onnx"
+        return None
     d = assets_dir(variant)
-    for name in cfg["default_cpu_names"]:
-        p = d / name
-        if p.is_file():
-            return p
+    if (d / "coldstart.onnx").is_file() and (d / "coldstart.bin").is_file():
+        return d / "coldstart.onnx"
     return None
 
 
@@ -111,7 +116,7 @@ def is_available(variant: str = "v2") -> bool:
     d = assets_dir(variant)
     if not ((d / "model.onnx").is_file() and (d / "model.bin").is_file()):
         return False
-    return _cpu_onnx_path(variant) is not None
+    return _coldstart_onnx_path(variant) is not None
 
 
 def _sessions(variant: str = "v2") -> dict:
@@ -124,24 +129,20 @@ def _sessions(variant: str = "v2") -> dict:
     if not devices:
         raise RuntimeError(f"No QNN EP devices available for Sortformer {variant} NPU diarizer.")
     d = assets_dir(variant)
-    cpu_path = _cpu_onnx_path(variant)
-    if cpu_path is None:
-        raise RuntimeError(f"Missing Sortformer {variant} warm-up ONNX.")
+    cold_path = _coldstart_onnx_path(variant)
+    if cold_path is None:
+        raise RuntimeError(f"Missing Sortformer {variant} cold-start NPU context.")
 
-    opts = ort.SessionOptions()
-    opts.log_severity_level = 3
-    opts.add_provider_for_devices(devices, {})
-    npu_sess = ort.InferenceSession(str(d / "model.onnx"), sess_options=opts)
+    def _open_qnn(path: Path) -> "ort.InferenceSession":
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3
+        opts.add_provider_for_devices(devices, {})
+        return ort.InferenceSession(str(path), sess_options=opts)
 
-    cpu_opts = ort.SessionOptions()
-    cpu_opts.log_severity_level = 3
-    cpu_opts.intra_op_num_threads = 4
-    cpu_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
-    cpu_sess = ort.InferenceSession(
-        str(cpu_path), sess_options=cpu_opts, providers=["CPUExecutionProvider"]
-    )
-
-    _SESSIONS[variant] = {"npu": npu_sess, "cpu": cpu_sess}
+    _SESSIONS[variant] = {
+        "coldstart": _open_qnn(cold_path),
+        "npu": _open_qnn(d / "model.onnx"),
+    }
     return _SESSIONS[variant]
 
 
@@ -161,7 +162,6 @@ class _SortformerAOSCache:
         self.n_weak_boost = math.floor(budget * WEAK_BOOST_RATE)
 
     def _update_silence_profile(self, embs: np.ndarray, probs: np.ndarray) -> None:
-        # embs: (T, 512), probs: (T, 4)
         sil_mask = probs.max(axis=-1) < SIL_THRESHOLD
         if np.any(sil_mask):
             sil_embs = embs[sil_mask]
@@ -235,10 +235,8 @@ class _SortformerAOSCache:
         fifo_preds: np.ndarray,
         chunk_preds: np.ndarray,
     ) -> None:
-        # Update silence profile from the newly observed chunk
         self._update_silence_profile(pre_embs[0, :valid, :], chunk_preds[:valid])
 
-        # Append new chunk embeddings & preds to fifo
         prev_fifo_len = self.fifo.shape[1]
         self.fifo = np.concatenate([self.fifo, pre_embs[:, :valid, :]], axis=1)
         fifo_all_preds = np.concatenate([fifo_preds[:prev_fifo_len], chunk_preds[:valid]], axis=0)
@@ -311,14 +309,43 @@ def _diarize_impl(audio: np.ndarray, sessions: dict, variant: str) -> list[tuple
     if total == 0:
         return []
 
+    cold_npu = sessions["coldstart"]
     npu = sessions["npu"]
-    cpu = sessions["cpu"]
     cache = _SortformerAOSCache()
 
-    all_preds: list[np.ndarray] = []
-    n_chunks = (total + CHUNK_MEL - 1) // CHUNK_MEL
+    # 1-shot cold-start on NPU (first <= 29.76 s)
+    cur0 = min(COLDSTART_MEL, total)
+    cf0 = np.zeros((1, COLDSTART_MEL, 128), dtype=np.float32)
+    cf0[0, :cur0, :] = feats[:cur0]
+    valid0 = (cur0 + SUBSAMPLING - 1) // SUBSAMPLING
 
-    for ci in range(n_chunks):
+    outs0 = cold_npu.run(
+        None,
+        {
+            "chunk": cf0,
+            "chunk_lengths": np.array([cur0], dtype=np.int32),
+            "spkcache": np.zeros((1, 1, EMB_DIM), dtype=np.float32),
+            "spkcache_lengths": np.array([0], dtype=np.int32),
+            "fifo": np.zeros((1, 1, EMB_DIM), dtype=np.float32),
+            "fifo_lengths": np.array([0], dtype=np.int32),
+        },
+    )
+    preds0_all = next(o for o in outs0 if o.ndim == 3 and o.shape[-1] == N_SPK)[0]
+    embs0 = next(o for o in outs0 if o.ndim == 3 and o.shape[-1] == EMB_DIM)
+    # 1 (spkcache) + 1 (fifo) + 372 (chunk) = 374 -> chunk slice starts at index 2
+    chunk_preds0 = preds0_all[2 : 2 + valid0]
+    cache.update(
+        embs0,
+        valid0,
+        np.zeros((0, N_SPK), dtype=np.float32),
+        np.zeros((0, N_SPK), dtype=np.float32),
+        chunk_preds0,
+    )
+    all_preds: list[np.ndarray] = [chunk_preds0]
+
+    # Steady-state chunks 3+ on NPU
+    n_chunks = (total + CHUNK_MEL - 1) // CHUNK_MEL
+    for ci in range(COLDSTART_CHUNKS, n_chunks):
         a = ci * CHUNK_MEL
         b = min(a + CHUNK_MEL, total)
         cur = b - a
@@ -326,40 +353,23 @@ def _diarize_impl(audio: np.ndarray, sessions: dict, variant: str) -> list[tuple
         cf[0, :cur, :] = feats[a:b]
         valid = (cur + SUBSAMPLING - 1) // SUBSAMPLING
 
-        if ci < WARMUP_CHUNKS:
-            sc_len = cache.spkcache.shape[1]
-            ff_len = cache.fifo.shape[1]
-            feed = {
-                "chunk": cf[:, :cur, :],
-                "chunk_lengths": np.array([cur], dtype=np.int64),
-                "spkcache": cache.spkcache,
-                "spkcache_lengths": np.array([sc_len], dtype=np.int64),
-                "fifo": cache.fifo,
-                "fifo_lengths": np.array([ff_len], dtype=np.int64),
-            }
-            outs = cpu.run(
-                ["spkcache_fifo_chunk_preds", "chunk_pre_encode_embs"], feed
-            )
-            preds_all, pre_embs = outs[0][0], outs[1]
-            sc_preds = preds_all[:sc_len]
-            fifo_preds = preds_all[sc_len : sc_len + ff_len]
-            chunk_preds = preds_all[sc_len + ff_len : sc_len + ff_len + valid]
-        else:
-            sc_pad, ff_pad = _pad_state(cache.spkcache, cache.fifo)
-            feed = {
+        sc_pad, ff_pad = _pad_state(cache.spkcache, cache.fifo)
+        outs = npu.run(
+            None,
+            {
                 "chunk": cf,
                 "chunk_lengths": np.array([cur], dtype=np.int32),
                 "spkcache": sc_pad,
                 "spkcache_lengths": np.array([SPKCACHE_LEN], dtype=np.int32),
                 "fifo": ff_pad,
                 "fifo_lengths": np.array([FIFO_LEN], dtype=np.int32),
-            }
-            outs = npu.run(None, feed)
-            preds_all = next(o for o in outs if o.ndim == 3 and o.shape[-1] == N_SPK)[0]
-            pre_embs = next(o for o in outs if o.ndim == 3 and o.shape[-1] == EMB_DIM)
-            sc_preds = preds_all[:SPKCACHE_LEN]
-            fifo_preds = preds_all[SPKCACHE_LEN : SPKCACHE_LEN + FIFO_LEN]
-            chunk_preds = preds_all[SPKCACHE_LEN + FIFO_LEN :][:valid]
+            },
+        )
+        preds_all = next(o for o in outs if o.ndim == 3 and o.shape[-1] == N_SPK)[0]
+        pre_embs = next(o for o in outs if o.ndim == 3 and o.shape[-1] == EMB_DIM)
+        sc_preds = preds_all[:SPKCACHE_LEN]
+        fifo_preds = preds_all[SPKCACHE_LEN : SPKCACHE_LEN + FIFO_LEN]
+        chunk_preds = preds_all[SPKCACHE_LEN + FIFO_LEN :][:valid]
 
         cache.update(pre_embs, valid, sc_preds, fifo_preds, chunk_preds)
         all_preds.append(chunk_preds)
@@ -385,7 +395,7 @@ def _diarize_impl(audio: np.ndarray, sessions: dict, variant: str) -> list[tuple
 
 
 class SortformerNpuDiarizer:
-    """NPU diarizer backend for Sortformer v2 / v2.1 (<=4 speakers)."""
+    """Full-NPU diarizer backend for Sortformer v2 / v2.1 (<=4 speakers)."""
 
     def __init__(self, variant: str = "v2", device=None) -> None:
         if variant not in _VARIANT_CFG:
