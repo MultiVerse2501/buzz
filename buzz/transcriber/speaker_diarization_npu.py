@@ -38,6 +38,7 @@ arm and the speaker-identification emissions alike. Without it the worker
 falls back to the CPU torch aligner unchanged.
 """
 
+import functools
 import json
 import logging
 import os
@@ -244,6 +245,7 @@ def hz2mel(f):
     return 1127.0 * np.log(1.0 + np.asarray(f) / 700.0)
 
 
+@functools.lru_cache(maxsize=8)
 def _mel_banks_kaldi(n_mels: int, n_fft: int, sr: int,
                      low_f: float, high_f: float) -> np.ndarray:
     """Kaldi MelBanks (vtln off) — verbatim port of the harness bank
@@ -287,7 +289,8 @@ def _kaldi_fbank(wave1d: np.ndarray, n_mels: int = N_MELS) -> np.ndarray:
     frames = pre * win[None, :]
     spec = np.abs(np.fft.rfft(frames, n=nfft, axis=1)) ** 2 / nfft
     fb = _mel_banks_kaldi(n_mels, nfft, SR, 20.0, 0.0)
-    return np.log(np.maximum(spec @ fb.T, 1e-10)).astype(np.float32)
+    # einsum avoids waking OpenBLAS worker threads for this tiny (<=148 x 257) x (257 x 80) product
+    return np.log(np.maximum(np.einsum("ij,kj->ik", spec, fb), 1e-10)).astype(np.float32)
 
 
 def _titanet_features(wav1d: np.ndarray) -> tuple[np.ndarray, int]:
@@ -639,19 +642,38 @@ class NpuDiarizer:
 
 
 def create_diarizer(diarizer_name: str):
-    """Backend factory for the identification worker: returns an NpuDiarizer
-    when the requested diarizer can run on the NPU (the MSDD algorithm), None
-    when the NPU is unavailable (caller falls back to the legacy NeMo path),
-    and raises a clear error for a diarizer that has no NPU artifact."""
-    if not is_available():
-        _ensure_assets()  # download-on-first-use; no-op when present
-    if not is_available():
-        return None
+    """Backend factory for the identification worker: returns an NPU diarizer
+    for the requested algorithm when its NPU assets are available, None when
+    the NPU is unavailable (caller falls back to the legacy NeMo path), and
+    raises a clear error for an unsupported diarizer name."""
     if diarizer_name == "msdd":
+        if not is_available():
+            _ensure_assets()  # download-on-first-use; no-op when present
+        if not is_available():
+            return None
         return NpuDiarizer()
+
+    if diarizer_name == "nemotron":
+        from buzz.transcriber import diarizer_nemotron_npu
+        if not diarizer_nemotron_npu.is_available():
+            return None
+        return diarizer_nemotron_npu.NemotronNpuDiarizer()
+
+    if diarizer_name == "sortformer":
+        from buzz.transcriber import diarizer_sortformer_npu
+        if not diarizer_sortformer_npu.is_available("v2"):
+            return None
+        return diarizer_sortformer_npu.SortformerNpuDiarizer(variant="v2")
+
+    if diarizer_name == "sortformer-v2.1":
+        from buzz.transcriber import diarizer_sortformer_npu
+        if not diarizer_sortformer_npu.is_available("v2.1"):
+            return None
+        return diarizer_sortformer_npu.SortformerNpuDiarizer(variant="v2.1")
+
     raise RuntimeError(
         f"The {diarizer_name} diarizer has no NPU implementation. "
-        "Use the MSDD diarizer.")
+        "Supported NPU diarizers: msdd, nemotron, sortformer, sortformer-v2.1.")
 
 
 def create_emissions_provider():

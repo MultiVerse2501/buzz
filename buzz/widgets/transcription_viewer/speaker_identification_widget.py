@@ -808,11 +808,17 @@ class SpeakerIdentificationWidget(QWidget):
         self.diarizer_button_group = QButtonGroup(self)
         self.msdd_radio = QRadioButton(_("MSDD"), self)
         self.msdd_radio.setChecked(True)
-        self.sortformer_radio = QRadioButton(_("Sortformer"), self)
+        self.nemotron_radio = QRadioButton(_("Nemotron-3"), self)
+        self.sortformer_radio = QRadioButton(_("Sortformer v2"), self)
+        self.sortformer_v21_radio = QRadioButton(_("Sortformer v2.1"), self)
         self.diarizer_button_group.addButton(self.msdd_radio)
+        self.diarizer_button_group.addButton(self.nemotron_radio)
         self.diarizer_button_group.addButton(self.sortformer_radio)
+        self.diarizer_button_group.addButton(self.sortformer_v21_radio)
         model_selection_layout.addWidget(self.msdd_radio)
+        model_selection_layout.addWidget(self.nemotron_radio)
         model_selection_layout.addWidget(self.sortformer_radio)
+        model_selection_layout.addWidget(self.sortformer_v21_radio)
         model_selection_layout.addSpacing(12)
         model_selection_layout.addWidget(QLabel(_("Speakers:"), self))
 
@@ -824,7 +830,7 @@ class SpeakerIdentificationWidget(QWidget):
             _("Set the known number of speakers, or use Auto to detect it.")
         )
         model_selection_layout.addWidget(self.speaker_count_combo)
-        self.sortformer_radio.toggled.connect(self._on_diarizer_changed)
+        self.msdd_radio.toggled.connect(self._on_diarizer_changed)
         model_selection_layout.addStretch()
 
         self.progress_bar = QProgressBar(self)
@@ -1040,7 +1046,7 @@ class SpeakerIdentificationWidget(QWidget):
         self.model_selection_widget.setVisible(False)
         self.progress_bar.setVisible(True)
 
-        diarizer = "sortformer" if self.sortformer_radio.isChecked() else "msdd"
+        diarizer = self._selected_diarizer()
         num_speakers = (
             self.speaker_count_combo.currentData() if diarizer == "msdd" else None
         )
@@ -1074,10 +1080,19 @@ class SpeakerIdentificationWidget(QWidget):
 
         self.thread.start()
 
-    def _on_diarizer_changed(self, sortformer_selected: bool) -> None:
+    def _selected_diarizer(self) -> str:
+        if self.nemotron_radio.isChecked():
+            return "nemotron"
+        if self.sortformer_v21_radio.isChecked():
+            return "sortformer-v2.1"
+        if self.sortformer_radio.isChecked():
+            return "sortformer"
+        return "msdd"
+
+    def _on_diarizer_changed(self, msdd_selected: bool) -> None:
         """Enable the exact speaker count only for models that support it."""
-        self.speaker_count_combo.setEnabled(not sortformer_selected)
-        if sortformer_selected:
+        self.speaker_count_combo.setEnabled(msdd_selected)
+        if not msdd_selected:
             self.speaker_count_combo.setCurrentIndex(0)
 
     def on_cancel_button_clicked(self):
