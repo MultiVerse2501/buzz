@@ -52,6 +52,23 @@ MIN_TURN_S = 0.2
 ASSET_SUBDIR = "speaker-id-nemotron-npu"
 ASSET_FILES = ("model.onnx", "model.bin", "embedder.onnx", "silence_embeds.npy")
 
+# Placeholder registry rows for download-on-first-use (same {file, sha256,
+# zip_bytes} shape as SPEAKER_ID_NPU_ASSETS). Empty sha256 / zip_bytes == 0
+# marks a row as unhosted; _ensure_assets() skips downloading until real
+# release hashes are populated.
+NEMOTRON_NPU_ASSETS = {
+    "x2-elite": {
+        "file": "speaker-id-nemotron-npu-x2-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
+    },
+    "x-elite": {
+        "file": "speaker-id-nemotron-npu-x-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
+    },
+}
+
 _MEL_FB: np.ndarray | None = None
 _SESSIONS: dict | None = None
 
@@ -276,6 +293,53 @@ def is_available() -> bool:
         return False
     d = assets_dir()
     return all((d / f).is_file() for f in ASSET_FILES)
+
+
+def _ensure_assets() -> bool:
+    """Download-on-first-use for the Nemotron-3 NPU bundle (no-op when present
+    or when the chipset row is still an unhosted placeholder)."""
+    if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
+        return False
+    try:
+        from buzz.npu_capability import detected_chipset
+        chipset = detected_chipset()
+        if chipset not in NEMOTRON_NPU_ASSETS:
+            return False
+    except Exception:
+        return False
+    if all((assets_dir() / f).is_file() for f in ASSET_FILES):
+        return True
+    asset = NEMOTRON_NPU_ASSETS[chipset]
+    if not asset.get("sha256") or asset.get("zip_bytes", 0) <= 0:
+        logging.debug(
+            "Nemotron-3 NPU asset row for %s is a placeholder (not hosted yet)",
+            chipset,
+        )
+        return False
+    try:
+        from buzz.model_loader import (
+            download_npu_asset_zip,
+            extract_npu_asset_zip,
+            npu_asset_url,
+        )
+
+        d = assets_dir()
+        os.makedirs(d.parent, exist_ok=True)
+        zip_path = str(d.parent / asset["file"])
+        if not os.path.isfile(zip_path):
+            if not download_npu_asset_zip(
+                npu_asset_url(asset["file"]),
+                zip_path,
+                asset["sha256"],
+                asset["zip_bytes"],
+            ):
+                return False
+        if not extract_npu_asset_zip(zip_path, str(d)):
+            return False
+    except Exception:
+        logging.warning("Nemotron-3 NPU asset provisioning failed", exc_info=True)
+        return False
+    return is_available()
 
 
 def _sessions() -> dict:

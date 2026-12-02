@@ -59,16 +59,48 @@ OFFSET_THRESHOLD = 0.35
 MERGE_GAP_S = 0.2
 MIN_TURN_S = 0.2
 
+# Placeholder registry rows for download-on-first-use (same {file, sha256,
+# zip_bytes} shape as SPEAKER_ID_NPU_ASSETS). Empty sha256 / zip_bytes == 0
+# marks a row as unhosted; _ensure_assets() skips downloading until real
+# release hashes are populated.
+SORTFORMER_V2_NPU_ASSETS = {
+    "x2-elite": {
+        "file": "speaker-id-sortformer-v2-npu-x2-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
+    },
+    "x-elite": {
+        "file": "speaker-id-sortformer-v2-npu-x-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
+    },
+}
+
+SORTFORMER_V21_NPU_ASSETS = {
+    "x2-elite": {
+        "file": "speaker-id-sortformer-v21-npu-x2-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
+    },
+    "x-elite": {
+        "file": "speaker-id-sortformer-v21-npu-x-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
+    },
+}
+
 _VARIANT_CFG = {
     "v2": {
         "subdir": "speaker-id-sortformer-v2-npu",
         "env_dir": "BUZZ_SORTFORMER_V2_NPU_DIR",
         "env_coldstart": "BUZZ_SORTFORMER_V2_COLDSTART_DIR",
+        "assets": SORTFORMER_V2_NPU_ASSETS,
     },
     "v2.1": {
         "subdir": "speaker-id-sortformer-v21-npu",
         "env_dir": "BUZZ_SORTFORMER_V21_NPU_DIR",
         "env_coldstart": "BUZZ_SORTFORMER_V21_COLDSTART_DIR",
+        "assets": SORTFORMER_V21_NPU_ASSETS,
     },
 }
 
@@ -119,6 +151,94 @@ def is_available(variant: str = "v2") -> bool:
     return _coldstart_onnx_path(variant) is not None
 
 
+def _ensure_assets(variant: str = "v2") -> bool:
+    """Download-on-first-use for a Sortformer NPU bundle (no-op when present
+    or when the chipset row is still an unhosted placeholder)."""
+    if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
+        return False
+    assets_map = _VARIANT_CFG[variant]["assets"]
+    try:
+        from buzz.npu_capability import detected_chipset
+        chipset = detected_chipset()
+        if chipset not in assets_map:
+            return False
+    except Exception:
+        return False
+    if is_available(variant):
+        return True
+    asset = assets_map[chipset]
+    if not asset.get("sha256") or asset.get("zip_bytes", 0) <= 0:
+        logging.debug(
+            "Sortformer %s NPU asset row for %s is a placeholder (not hosted yet)",
+            variant,
+            chipset,
+        )
+        return False
+    try:
+        from buzz.model_loader import (
+            download_npu_asset_zip,
+            extract_npu_asset_zip,
+            npu_asset_url,
+        )
+
+        d = assets_dir(variant)
+        os.makedirs(d.parent, exist_ok=True)
+        zip_path = str(d.parent / asset["file"])
+        if not os.path.isfile(zip_path):
+            if not download_npu_asset_zip(
+                npu_asset_url(asset["file"]),
+                zip_path,
+                asset["sha256"],
+                asset["zip_bytes"],
+            ):
+                return False
+        if not extract_npu_asset_zip(zip_path, str(d)):
+            return False
+    except Exception:
+        logging.warning(
+            "Sortformer %s NPU asset provisioning failed", variant, exc_info=True
+        )
+        return False
+    return is_available(variant)
+
+
+def _read_geometry(cold_sess, steady_sess) -> dict:
+    """Derive all tensor dimensions from the loaded ONNX/QNN sessions so the
+    driver adapts automatically to any compiled Sortformer geometry."""
+    cold_in = {inp.name: inp.shape for inp in cold_sess.get_inputs()}
+    steady_in = {inp.name: inp.shape for inp in steady_sess.get_inputs()}
+    steady_out = [out.shape for out in steady_sess.get_outputs()]
+
+    cold_mel = int(cold_in["chunk"][1])
+    n_mels = int(steady_in["chunk"][2])
+    chunk_mel = int(steady_in["chunk"][1])
+    spkcache_len = int(steady_in["spkcache"][1])
+    fifo_len = int(steady_in["fifo"][1])
+    emb_dim = int(steady_in["spkcache"][2])
+    cold_sc_rows = int(cold_in["spkcache"][1])
+    cold_ff_rows = int(cold_in["fifo"][1])
+
+    emb_out = next(s for s in steady_out if len(s) == 3 and int(s[2]) == emb_dim)
+    pred_out = next(s for s in steady_out if len(s) == 3 and int(s[2]) != emb_dim)
+    chunk_len = int(emb_out[1])
+    n_spk = int(pred_out[2])
+    subsampling = chunk_mel // chunk_len
+
+    return {
+        "cold_mel": cold_mel,
+        "chunk_mel": chunk_mel,
+        "n_mels": n_mels,
+        "spkcache_len": spkcache_len,
+        "fifo_len": fifo_len,
+        "emb_dim": emb_dim,
+        "cold_sc_rows": cold_sc_rows,
+        "cold_ff_rows": cold_ff_rows,
+        "chunk_len": chunk_len,
+        "n_spk": n_spk,
+        "subsampling": subsampling,
+    }
+
+
 def _sessions(variant: str = "v2") -> dict:
     if variant in _SESSIONS:
         return _SESSIONS[variant]
@@ -139,9 +259,12 @@ def _sessions(variant: str = "v2") -> dict:
         opts.add_provider_for_devices(devices, {})
         return ort.InferenceSession(str(path), sess_options=opts)
 
+    cold_sess = _open_qnn(cold_path)
+    steady_sess = _open_qnn(d / "model.onnx")
     _SESSIONS[variant] = {
-        "coldstart": _open_qnn(cold_path),
-        "npu": _open_qnn(d / "model.onnx"),
+        "coldstart": cold_sess,
+        "npu": steady_sess,
+        "geom": _read_geometry(cold_sess, steady_sess),
     }
     return _SESSIONS[variant]
 
@@ -149,14 +272,25 @@ def _sessions(variant: str = "v2") -> dict:
 class _SortformerAOSCache:
     """Pure-NumPy Arrival-Order Speaker Cache matching NeMo SortformerModules."""
 
-    def __init__(self) -> None:
-        self.spkcache = np.zeros((1, 0, EMB_DIM), dtype=np.float32)
+    def __init__(
+        self,
+        spkcache_len: int = SPKCACHE_LEN,
+        fifo_len: int = FIFO_LEN,
+        emb_dim: int = EMB_DIM,
+        n_spk: int = N_SPK,
+    ) -> None:
+        self.spkcache_len = spkcache_len
+        self.fifo_len = fifo_len
+        self.emb_dim = emb_dim
+        self.n_spk = n_spk
+
+        self.spkcache = np.zeros((1, 0, emb_dim), dtype=np.float32)
         self.spkcache_preds: np.ndarray | None = None
-        self.fifo = np.zeros((1, 0, EMB_DIM), dtype=np.float32)
-        self.mean_sil_emb = np.zeros((EMB_DIM,), dtype=np.float32)
+        self.fifo = np.zeros((1, 0, emb_dim), dtype=np.float32)
+        self.mean_sil_emb = np.zeros((emb_dim,), dtype=np.float32)
         self.n_sil_frames = 0
 
-        budget = SPKCACHE_LEN // N_SPK - SPKCACHE_SIL_FRAMES_PER_SPK
+        budget = spkcache_len // n_spk - SPKCACHE_SIL_FRAMES_PER_SPK
         self.min_pos_scores = math.floor(budget * MIN_POS_SCORES_RATE)
         self.n_strong_boost = math.floor(budget * STRONG_BOOST_RATE)
         self.n_weak_boost = math.floor(budget * WEAK_BOOST_RATE)
@@ -200,7 +334,7 @@ class _SortformerAOSCache:
     ) -> tuple[np.ndarray, np.ndarray]:
         num_frames, num_speakers = probs.shape
         scores = self._get_frame_scores(probs)
-        scores[SPKCACHE_LEN:] += SCORES_BOOST_LATEST
+        scores[self.spkcache_len :] += SCORES_BOOST_LATEST
         scores = self._boost_scores(scores, self.n_strong_boost, -2.0 * math.log(0.5))
         scores = self._boost_scores(scores, self.n_weak_boost, -math.log(0.5))
 
@@ -217,7 +351,7 @@ class _SortformerAOSCache:
         sentinel = num_scored * num_speakers
         flat = scores.T.reshape(-1)
 
-        k = SPKCACHE_LEN
+        k = self.spkcache_len
         topk_idx = np.argpartition(flat, -k)[-k:]
         topk_sc = flat[topk_idx]
         topk_idx = np.where(topk_sc == -np.inf, sentinel, topk_idx)
@@ -241,8 +375,8 @@ class _SortformerAOSCache:
         self.fifo = np.concatenate([self.fifo, pre_embs[:, :valid, :]], axis=1)
         fifo_all_preds = np.concatenate([fifo_preds[:prev_fifo_len], chunk_preds[:valid]], axis=0)
 
-        if self.fifo.shape[1] > FIFO_LEN:
-            pop = self.fifo.shape[1] - FIFO_LEN
+        if self.fifo.shape[1] > self.fifo_len:
+            pop = self.fifo.shape[1] - self.fifo_len
             pop_embs = self.fifo[0, :pop, :]
             pop_preds = fifo_all_preds[:pop]
             self.fifo = self.fifo[:, pop:, :]
@@ -256,7 +390,7 @@ class _SortformerAOSCache:
             cat_embs = np.concatenate([self.spkcache[0], pop_embs], axis=0)
             cat_preds = np.concatenate([stored_sc_preds, pop_preds], axis=0)
 
-            if cat_embs.shape[0] > SPKCACHE_LEN:
+            if cat_embs.shape[0] > self.spkcache_len:
                 cat_embs, cat_preds = self._compress(cat_embs, cat_preds)
                 self.spkcache_preds = cat_preds
             else:
@@ -265,14 +399,20 @@ class _SortformerAOSCache:
             self.spkcache = cat_embs[None]
 
 
-def _pad_state(spkcache: np.ndarray, fifo: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    sc = np.zeros((1, SPKCACHE_LEN, EMB_DIM), dtype=np.float32)
+def _pad_state(
+    spkcache: np.ndarray,
+    fifo: np.ndarray,
+    spkcache_len: int = SPKCACHE_LEN,
+    fifo_len: int = FIFO_LEN,
+    emb_dim: int = EMB_DIM,
+) -> tuple[np.ndarray, np.ndarray]:
+    sc = np.zeros((1, spkcache_len, emb_dim), dtype=np.float32)
     if spkcache.shape[1] > 0:
-        n = min(spkcache.shape[1], SPKCACHE_LEN)
+        n = min(spkcache.shape[1], spkcache_len)
         sc[:, :n, :] = spkcache[:, -n:, :]
-    ff = np.zeros((1, FIFO_LEN, EMB_DIM), dtype=np.float32)
+    ff = np.zeros((1, fifo_len, emb_dim), dtype=np.float32)
     if fifo.shape[1] > 0:
-        n = min(fifo.shape[1], FIFO_LEN)
+        n = min(fifo.shape[1], fifo_len)
         ff[:, :n, :] = fifo[:, -n:, :]
     return sc, ff
 
@@ -311,73 +451,90 @@ def _diarize_impl(audio: np.ndarray, sessions: dict, variant: str) -> list[tuple
 
     cold_npu = sessions["coldstart"]
     npu = sessions["npu"]
-    cache = _SortformerAOSCache()
+    g = sessions["geom"]
+    cold_mel = g["cold_mel"]
+    chunk_mel = g["chunk_mel"]
+    n_mels = g["n_mels"]
+    spkcache_len = g["spkcache_len"]
+    fifo_len = g["fifo_len"]
+    emb_dim = g["emb_dim"]
+    n_spk = g["n_spk"]
+    subsampling = g["subsampling"]
 
-    # 1-shot cold-start on NPU (first <= 29.76 s)
-    cur0 = min(COLDSTART_MEL, total)
-    cf0 = np.zeros((1, COLDSTART_MEL, 128), dtype=np.float32)
+    cache = _SortformerAOSCache(
+        spkcache_len=spkcache_len, fifo_len=fifo_len, emb_dim=emb_dim, n_spk=n_spk
+    )
+
+    # 1-shot cold-start on NPU
+    cur0 = min(cold_mel, total)
+    cf0 = np.zeros((1, cold_mel, n_mels), dtype=np.float32)
     cf0[0, :cur0, :] = feats[:cur0]
-    valid0 = (cur0 + SUBSAMPLING - 1) // SUBSAMPLING
+    valid0 = (cur0 + subsampling - 1) // subsampling
 
     outs0 = cold_npu.run(
         None,
         {
             "chunk": cf0,
             "chunk_lengths": np.array([cur0], dtype=np.int32),
-            "spkcache": np.zeros((1, 1, EMB_DIM), dtype=np.float32),
+            "spkcache": np.zeros((1, g["cold_sc_rows"], emb_dim), dtype=np.float32),
             "spkcache_lengths": np.array([0], dtype=np.int32),
-            "fifo": np.zeros((1, 1, EMB_DIM), dtype=np.float32),
+            "fifo": np.zeros((1, g["cold_ff_rows"], emb_dim), dtype=np.float32),
             "fifo_lengths": np.array([0], dtype=np.int32),
         },
     )
-    preds0_all = next(o for o in outs0 if o.ndim == 3 and o.shape[-1] == N_SPK)[0]
-    embs0 = next(o for o in outs0 if o.ndim == 3 and o.shape[-1] == EMB_DIM)
-    # 1 (spkcache) + 1 (fifo) + 372 (chunk) = 374 -> chunk slice starts at index 2
-    chunk_preds0 = preds0_all[2 : 2 + valid0]
+    preds0_all = next(o for o in outs0 if o.ndim == 3 and o.shape[-1] == n_spk)[0]
+    embs0 = next(o for o in outs0 if o.ndim == 3 and o.shape[-1] == emb_dim)
+    prefix_rows = preds0_all.shape[0] - embs0.shape[1]
+    if prefix_rows < 0:
+        raise RuntimeError(
+            f"Unexpected Sortformer cold-start output shapes: "
+            f"preds={preds0_all.shape}, embs={embs0.shape}"
+        )
+    chunk_preds0 = preds0_all[prefix_rows : prefix_rows + valid0]
     cache.update(
         embs0,
         valid0,
-        np.zeros((0, N_SPK), dtype=np.float32),
-        np.zeros((0, N_SPK), dtype=np.float32),
+        np.zeros((0, n_spk), dtype=np.float32),
+        np.zeros((0, n_spk), dtype=np.float32),
         chunk_preds0,
     )
     all_preds: list[np.ndarray] = [chunk_preds0]
 
-    # Steady-state chunks 3+ on NPU
-    n_chunks = (total + CHUNK_MEL - 1) // CHUNK_MEL
-    for ci in range(COLDSTART_CHUNKS, n_chunks):
-        a = ci * CHUNK_MEL
-        b = min(a + CHUNK_MEL, total)
+    # Steady-state chunks on NPU
+    for a in range(cold_mel, total, chunk_mel):
+        b = min(a + chunk_mel, total)
         cur = b - a
-        cf = np.zeros((1, CHUNK_MEL, 128), dtype=np.float32)
+        cf = np.zeros((1, chunk_mel, n_mels), dtype=np.float32)
         cf[0, :cur, :] = feats[a:b]
-        valid = (cur + SUBSAMPLING - 1) // SUBSAMPLING
+        valid = (cur + subsampling - 1) // subsampling
 
-        sc_pad, ff_pad = _pad_state(cache.spkcache, cache.fifo)
+        sc_pad, ff_pad = _pad_state(
+            cache.spkcache, cache.fifo, spkcache_len, fifo_len, emb_dim
+        )
         outs = npu.run(
             None,
             {
                 "chunk": cf,
                 "chunk_lengths": np.array([cur], dtype=np.int32),
                 "spkcache": sc_pad,
-                "spkcache_lengths": np.array([SPKCACHE_LEN], dtype=np.int32),
+                "spkcache_lengths": np.array([spkcache_len], dtype=np.int32),
                 "fifo": ff_pad,
-                "fifo_lengths": np.array([FIFO_LEN], dtype=np.int32),
+                "fifo_lengths": np.array([fifo_len], dtype=np.int32),
             },
         )
-        preds_all = next(o for o in outs if o.ndim == 3 and o.shape[-1] == N_SPK)[0]
-        pre_embs = next(o for o in outs if o.ndim == 3 and o.shape[-1] == EMB_DIM)
-        sc_preds = preds_all[:SPKCACHE_LEN]
-        fifo_preds = preds_all[SPKCACHE_LEN : SPKCACHE_LEN + FIFO_LEN]
-        chunk_preds = preds_all[SPKCACHE_LEN + FIFO_LEN :][:valid]
+        preds_all = next(o for o in outs if o.ndim == 3 and o.shape[-1] == n_spk)[0]
+        pre_embs = next(o for o in outs if o.ndim == 3 and o.shape[-1] == emb_dim)
+        sc_preds = preds_all[:spkcache_len]
+        fifo_preds = preds_all[spkcache_len : spkcache_len + fifo_len]
+        chunk_preds = preds_all[spkcache_len + fifo_len :][:valid]
 
         cache.update(pre_embs, valid, sc_preds, fifo_preds, chunk_preds)
         all_preds.append(chunk_preds)
 
-    probs_all = np.concatenate(all_preds, axis=0)  # (T_80ms, 4)
+    probs_all = np.concatenate(all_preds, axis=0)
     speaker_ts: list[tuple[int, int, int]] = []
     active_slots: dict[int, int] = {}
-    for slot in range(N_SPK):
+    for slot in range(n_spk):
         turns = _turns_hysteresis_80ms(probs_all[:, slot])
         if turns:
             spk_id = active_slots.setdefault(slot, len(active_slots) + 1)

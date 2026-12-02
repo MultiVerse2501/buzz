@@ -68,3 +68,19 @@ def test_sortformer_is_available_checks_required_files(
     (cold_dir / "model.onnx").write_bytes(b"stub")
     (cold_dir / "model.bin").write_bytes(b"stub")
     assert diarizer_sortformer_npu.is_available(variant)
+
+
+def test_placeholder_asset_rows_skip_download(monkeypatch, tmp_path):
+    monkeypatch.setenv("BUZZ_DIARIZER_NPU", "1")
+    monkeypatch.setenv("BUZZ_NEMOTRON_NPU_DIR", str(tmp_path / "nem"))
+    monkeypatch.setenv("BUZZ_SORTFORMER_V2_NPU_DIR", str(tmp_path / "sf2"))
+    monkeypatch.setenv("BUZZ_SORTFORMER_V21_NPU_DIR", str(tmp_path / "sf21"))
+    monkeypatch.setattr("buzz.npu_capability.detected_chipset", lambda: "x-elite")
+
+    def _forbid_download(*args, **kwargs):
+        raise AssertionError("Placeholder rows must not attempt network download")
+
+    monkeypatch.setattr("buzz.model_loader.download_npu_asset_zip", _forbid_download)
+    assert diarizer_nemotron_npu._ensure_assets() is False
+    assert diarizer_sortformer_npu._ensure_assets("v2") is False
+    assert diarizer_sortformer_npu._ensure_assets("v2.1") is False
