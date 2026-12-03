@@ -106,18 +106,16 @@ MSDD_CHECKPOINT = {
 # sha256, zip_bytes} pinning as WHISPER_NPU_ASSETS, served from the fork's
 # npu-assets release. This chipset-specific packaging is temporary — the
 # long-term aim is hosting these blobs on Hugging Face.
-# Placeholder values (empty sha256 / zip_bytes == 0) mark a row as unhosted;
-# _ensure_assets() skips downloading until real release hashes are populated.
 SPEAKER_ID_NPU_ASSETS = {
     "x2-elite": {
         "file": "speaker-id-npu-duo-x2-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
+        "sha256": "c5f5e893a1aefdbafe41d9ba661a332e1f0b09006e9b427d8cbaa3b2e386435e",
+        "zip_bytes": 101202903,
     },
     "x-elite": {
         "file": "speaker-id-npu-duo-x-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
+        "sha256": "2d248f2c53ba5711e59bbb66dd033918af9c1390fbba331f7c640e6d93550467",
+        "zip_bytes": 94047186,
     },
 }
 
@@ -170,10 +168,9 @@ def is_available() -> bool:
 
 def _ensure_assets() -> bool:
     """Download-on-first-use for the MSDD bundle (no-op when the files are
-    present or when the chipset row is still an unhosted placeholder). Only
-    attempts on a supported chipset with the NPU diarizer enabled, downloading
-    the detected chipset's zip row; failures return False and callers treat
-    the NPU path as unavailable."""
+    present). Only attempts on a supported chipset with the NPU diarizer
+    enabled, downloading the detected chipset's zip row; failures return False
+    and callers treat the NPU path as unavailable."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
@@ -186,12 +183,6 @@ def _ensure_assets() -> bool:
     if all((assets_dir() / f).is_file() for f in ASSET_FILES):
         return True
     asset = SPEAKER_ID_NPU_ASSETS[chipset]
-    if not asset.get("sha256") or asset.get("zip_bytes", 0) <= 0:
-        logging.debug(
-            "Speaker-ID NPU asset row for %s is a placeholder (not hosted yet)",
-            chipset,
-        )
-        return False
     try:
         from buzz.model_loader import (download_npu_asset_zip,
                                        extract_npu_asset_zip, npu_asset_url)

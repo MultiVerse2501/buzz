@@ -61,20 +61,18 @@ ASSET_SUBDIR = "speaker-id-sortformer-v2-npu"
 ENV_DIR = "BUZZ_SORTFORMER_V2_NPU_DIR"
 ENV_COLDSTART = "BUZZ_SORTFORMER_V2_COLDSTART_DIR"
 
-# Placeholder registry rows for download-on-first-use (same {file, sha256,
-# zip_bytes} shape as SPEAKER_ID_NPU_ASSETS). Empty sha256 / zip_bytes == 0
-# marks a row as unhosted; _ensure_assets() skips downloading until real
-# release hashes are populated.
+# Registry rows for download-on-first-use (same {file, sha256, zip_bytes}
+# shape as SPEAKER_ID_NPU_ASSETS), served from the fork's npu-assets release.
 SORTFORMER_V2_NPU_ASSETS = {
     "x2-elite": {
         "file": "speaker-id-sortformer-v2-npu-x2-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
+        "sha256": "55fb018e9497645def37feed0e0745373d65b4177611b0636e149006748e0712",
+        "zip_bytes": 513547155,
     },
     "x-elite": {
         "file": "speaker-id-sortformer-v2-npu-x-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
+        "sha256": "a0f4367514964fcdaaf08f18e3200613090bc9c1309eebfa056bbbeb8c0288fd",
+        "zip_bytes": 512506774,
     },
 }
 
@@ -119,7 +117,7 @@ def is_available() -> bool:
 
 def _ensure_assets() -> bool:
     """Download-on-first-use for the Sortformer v2 NPU bundle (no-op when
-    present or when the chipset row is still an unhosted placeholder)."""
+    present)."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
@@ -132,12 +130,6 @@ def _ensure_assets() -> bool:
     if is_available():
         return True
     asset = SORTFORMER_V2_NPU_ASSETS[chipset]
-    if not asset.get("sha256") or asset.get("zip_bytes", 0) <= 0:
-        logging.debug(
-            "Sortformer v2 NPU asset row for %s is a placeholder (not hosted yet)",
-            chipset,
-        )
-        return False
     try:
         from buzz.model_loader import (
             download_npu_asset_zip,

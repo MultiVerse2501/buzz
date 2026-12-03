@@ -166,7 +166,7 @@ WHISPER_NPU_ASSET_FILES = (
 # BUZZ_NPU_ASSETS_BASE repoints the base for staging/tests.
 NPU_ASSETS_BASE = (
     "https://github.com/MultiVerse2501/QNN-ASR-add-on/releases/download"
-    "/npu-assets-v1"
+    "/npu-assets-v2"
 )
 
 

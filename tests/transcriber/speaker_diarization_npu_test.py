@@ -104,18 +104,17 @@ def test_sortformer_is_available_checks_required_files(monkeypatch, tmp_path):
     assert diarizer_sortformer_npu.is_available()
 
 
-def test_placeholder_asset_rows_skip_download(monkeypatch, tmp_path):
-    monkeypatch.setenv("BUZZ_DIARIZER_NPU", "1")
-    monkeypatch.setenv("BUZZ_NEMOTRON_NPU_DIR", str(tmp_path / "nem"))
-    monkeypatch.setenv("BUZZ_SORTFORMER_V2_NPU_DIR", str(tmp_path / "sf2"))
-    monkeypatch.setattr("buzz.npu_capability.detected_chipset", lambda: "x-elite")
-
-    def _forbid_download(*args, **kwargs):
-        raise AssertionError("Placeholder rows must not attempt network download")
-
-    monkeypatch.setattr("buzz.model_loader.download_npu_asset_zip", _forbid_download)
-    assert diarizer_nemotron_npu._ensure_assets() is False
-    assert diarizer_sortformer_npu._ensure_assets() is False
+def test_speaker_id_asset_rows_are_pinned_for_both_chipsets():
+    for table in (
+        speaker_diarization_npu.SPEAKER_ID_NPU_ASSETS,
+        diarizer_nemotron_npu.NEMOTRON_NPU_ASSETS,
+        diarizer_sortformer_npu.SORTFORMER_V2_NPU_ASSETS,
+    ):
+        assert set(table) == set(speaker_diarization_npu.SUPPORTED_CHIPSETS)
+        for row in table.values():
+            assert row["file"].endswith(".zip")
+            assert len(row["sha256"]) == 64
+            assert row["zip_bytes"] > 0
 
 
 def test_msdd_assets_exclude_the_compiled_decoder():

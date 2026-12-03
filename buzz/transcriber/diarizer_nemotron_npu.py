@@ -54,20 +54,18 @@ MIN_TURN_S = 0.2
 ASSET_SUBDIR = "speaker-id-nemotron-npu"
 ASSET_FILES = ("model.onnx", "model.bin", "embedder.onnx", "silence_embeds.npy")
 
-# Placeholder registry rows for download-on-first-use (same {file, sha256,
-# zip_bytes} shape as SPEAKER_ID_NPU_ASSETS). Empty sha256 / zip_bytes == 0
-# marks a row as unhosted; _ensure_assets() skips downloading until real
-# release hashes are populated.
+# Registry rows for download-on-first-use (same {file, sha256, zip_bytes}
+# shape as SPEAKER_ID_NPU_ASSETS), served from the fork's npu-assets release.
 NEMOTRON_NPU_ASSETS = {
     "x2-elite": {
         "file": "speaker-id-nemotron-npu-x2-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
+        "sha256": "1e6657dc3462330b17e929ca4c30ca2b6bfc10c74858ee7df30b86a0f92cdfa6",
+        "zip_bytes": 270822884,
     },
     "x-elite": {
         "file": "speaker-id-nemotron-npu-x-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
+        "sha256": "63122a2fc0e1d3fe285e04a023b32f1b946b567f5cfd341c1ba05309d1660a70",
+        "zip_bytes": 271175137,
     },
 }
 
@@ -292,8 +290,8 @@ def is_available() -> bool:
 
 
 def _ensure_assets() -> bool:
-    """Download-on-first-use for the Nemotron-3 NPU bundle (no-op when present
-    or when the chipset row is still an unhosted placeholder)."""
+    """Download-on-first-use for the Nemotron-3 NPU bundle (no-op when
+    present)."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
@@ -306,12 +304,6 @@ def _ensure_assets() -> bool:
     if all((assets_dir() / f).is_file() for f in ASSET_FILES):
         return True
     asset = NEMOTRON_NPU_ASSETS[chipset]
-    if not asset.get("sha256") or asset.get("zip_bytes", 0) <= 0:
-        logging.debug(
-            "Nemotron-3 NPU asset row for %s is a placeholder (not hosted yet)",
-            chipset,
-        )
-        return False
     try:
         from buzz.model_loader import (
             download_npu_asset_zip,
