@@ -16,6 +16,7 @@ VERSION_INFO = {
     "release_notes": "Some fixes.",
     "download_urls": {
         "windows_x64": ["https://example.com/Buzz-99.0.0.exe"],
+        "windows_arm64": ["https://example.com/Buzz-99.0.0-arm64.exe"],
         "macos_arm": ["https://example.com/Buzz-99.0.0-arm.dmg"],
         "macos_x86": ["https://example.com/Buzz-99.0.0-x86.dmg"],
     },
@@ -103,9 +104,22 @@ class TestIsNewerVersion:
 
 class TestGetDownloadUrl:
     def test_windows_returns_windows_urls(self, checker: UpdateChecker):
-        with patch.object(platform, "system", return_value="Windows"):
+        with patch.object(platform, "system", return_value="Windows"), \
+             patch.object(platform, "machine", return_value="x86_64"):
             urls = checker._get_download_url(VERSION_INFO["download_urls"])
             assert urls == ["https://example.com/Buzz-99.0.0.exe"]
+
+    def test_windows_arm64_returns_arm64_urls(self, checker: UpdateChecker):
+        with patch.object(platform, "system", return_value="Windows"), \
+             patch.object(platform, "machine", return_value="ARM64"):
+            urls = checker._get_download_url(VERSION_INFO["download_urls"])
+            assert urls == ["https://example.com/Buzz-99.0.0-arm64.exe"]
+
+    def test_windows_arm64_returns_empty_when_only_x64_published(self, checker: UpdateChecker):
+        with patch.object(platform, "system", return_value="Windows"), \
+             patch.object(platform, "machine", return_value="ARM64"):
+            urls = checker._get_download_url({"windows_x64": ["https://example.com/Buzz-99.0.0.exe"]})
+            assert urls == []
 
     def test_macos_arm_returns_arm_urls(self, checker: UpdateChecker):
         with patch.object(platform, "system", return_value="Darwin"), \
@@ -125,7 +139,8 @@ class TestGetDownloadUrl:
             assert urls == []
 
     def test_wraps_plain_string_in_list(self, checker: UpdateChecker):
-        with patch.object(platform, "system", return_value="Windows"):
+        with patch.object(platform, "system", return_value="Windows"), \
+             patch.object(platform, "machine", return_value="x86_64"):
             urls = checker._get_download_url({"windows_x64": "https://example.com/a.exe"})
             assert urls == ["https://example.com/a.exe"]
 
@@ -183,10 +198,28 @@ class TestCheckForUpdates:
         assert stored != ""
         datetime.fromisoformat(stored)  # should not raise
 
+    def test_does_not_emit_when_no_download_url_for_platform(self, settings: Settings):
+        received = []
+        x64_only = {
+            **VERSION_INFO,
+            "download_urls": {"windows_x64": ["https://example.com/Buzz-99.0.0.exe"]},
+        }
+        checker = self._make_checker(settings, x64_only)
+        checker.update_available.connect(lambda info: received.append(info))
+
+        with patch.object(platform, "system", return_value="Windows"), \
+             patch.object(platform, "machine", return_value="ARM64"), \
+             patch("buzz.update_checker.VERSION", "1.0.0"):
+            checker.check_for_updates()
+
+        assert received == []
+        assert settings.value(Settings.Key.UPDATE_AVAILABLE_VERSION, "") == ""
+
     def test_stores_available_version_when_update_found(self, settings: Settings):
         checker = self._make_checker(settings, VERSION_INFO)
 
         with patch.object(platform, "system", return_value="Windows"), \
+             patch.object(platform, "machine", return_value="x86_64"), \
              patch("buzz.update_checker.VERSION", "1.0.0"):
             checker.check_for_updates()
 

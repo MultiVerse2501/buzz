@@ -101,7 +101,7 @@ class UpdateChecker(QObject):
             #Get the download url for current platform
             download_url = self._get_download_url(download_urls)
 
-            if self._is_newer_version(remote_version):
+            if self._is_newer_version(remote_version) and download_url:
                 logging.info(f"Update available: {remote_version}")
 
                 #Store the available version
@@ -133,7 +133,10 @@ class UpdateChecker(QObject):
         machine = platform.machine().lower()
 
         if system == "Windows":
-            urls = download_urls.get("windows_x64", [])
+            if machine in ("arm64", "aarch64"):
+                urls = download_urls.get("windows_arm64", [])
+            else:
+                urls = download_urls.get("windows_x64", [])
         elif system == "Darwin":
             if machine in ("arm64", "aarch64"):
                 urls = download_urls.get("macos_arm", [])
