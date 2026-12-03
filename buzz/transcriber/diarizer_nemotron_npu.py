@@ -117,7 +117,7 @@ def _mel_filterbank() -> np.ndarray:
 
 def extract_mel_128(wav: np.ndarray) -> np.ndarray:
     """128-bin Slaney-normed log-mel features (T, 128) float32 matching
-    Nemotron-3 and Sortformer v2/v2.1."""
+    Nemotron-3 and Sortformer v2."""
     x = np.asarray(wav, dtype=np.float32).flatten()
     if x.size == 0:
         return np.zeros((0, N_MELS), dtype=np.float32)

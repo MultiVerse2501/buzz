@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
 
 from buzz.locale import _
 
-DIARIZERS = ("msdd", "nemotron", "sortformer", "sortformer-v2.1")
+DIARIZERS = ("msdd", "nemotron", "sortformer")
 DEFAULT_DIARIZER = "msdd"
 
 
@@ -105,7 +105,6 @@ class SpeakerIdentificationOptionsWidget(QWidget):
         self.diarizer_combo_box.addItem(_("MSDD"), "msdd")
         self.diarizer_combo_box.addItem(_("Nemotron-3"), "nemotron")
         self.diarizer_combo_box.addItem(_("Sortformer v2"), "sortformer")
-        self.diarizer_combo_box.addItem(_("Sortformer v2.1"), "sortformer-v2.1")
         self.diarizer_combo_box.setCurrentIndex(
             max(self.diarizer_combo_box.findData(self.options.speaker_diarizer), 0)
         )

@@ -663,23 +663,15 @@ def create_diarizer(diarizer_name: str):
 
     if diarizer_name == "sortformer":
         from buzz.transcriber import diarizer_sortformer_npu
-        if not diarizer_sortformer_npu.is_available("v2"):
-            diarizer_sortformer_npu._ensure_assets("v2")
-        if not diarizer_sortformer_npu.is_available("v2"):
+        if not diarizer_sortformer_npu.is_available():
+            diarizer_sortformer_npu._ensure_assets()
+        if not diarizer_sortformer_npu.is_available():
             return None
-        return diarizer_sortformer_npu.SortformerNpuDiarizer(variant="v2")
-
-    if diarizer_name == "sortformer-v2.1":
-        from buzz.transcriber import diarizer_sortformer_npu
-        if not diarizer_sortformer_npu.is_available("v2.1"):
-            diarizer_sortformer_npu._ensure_assets("v2.1")
-        if not diarizer_sortformer_npu.is_available("v2.1"):
-            return None
-        return diarizer_sortformer_npu.SortformerNpuDiarizer(variant="v2.1")
+        return diarizer_sortformer_npu.SortformerNpuDiarizer()
 
     raise RuntimeError(
         f"The {diarizer_name} diarizer has no NPU implementation. "
-        "Supported NPU diarizers: msdd, nemotron, sortformer, sortformer-v2.1.")
+        "Supported NPU diarizers: msdd, nemotron, sortformer.")
 
 
 def create_emissions_provider():

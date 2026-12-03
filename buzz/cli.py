@@ -41,7 +41,6 @@ class CommandLineDiarizer(enum.Enum):
     MSDD = "msdd"
     NEMOTRON = "nemotron"
     SORTFORMER = "sortformer"
-    SORTFORMER_V21 = "sortformer-v2.1"
 
 
 DEFAULT_DIARIZER = CommandLineDiarizer.MSDD.value

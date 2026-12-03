@@ -1,5 +1,4 @@
-"""Full-NPU speaker diarization via Sortformer v2 (CC-BY-4.0) and v2.1 (NVIDIA
-Open Model License), <=4 speakers.
+"""Full-NPU speaker diarization via Sortformer v2 (CC-BY-4.0), <=4 speakers.
 
 Runs 100% on the Snapdragon HTP (no CPU ONNX warm-up model, no Titanet, no
 external clustering, k <= 4 guaranteed):
@@ -12,14 +11,12 @@ external clustering, k <= 4 guaranteed):
   - Direct 4-slot thresholding (`onset = offset = 0.35`).
 
 Assets live in `<model_root>/speaker-id-sortformer-v2-npu/` (env override
-`BUZZ_SORTFORMER_V2_NPU_DIR`) or `<model_root>/speaker-id-sortformer-v21-npu/`
-(env override `BUZZ_SORTFORMER_V21_NPU_DIR`):
+`BUZZ_SORTFORMER_V2_NPU_DIR`):
 
   model.onnx / model.bin          compiled chunk-992 QNN EPContext pair
   coldstart.onnx / coldstart.bin  compiled coldstart-2976 QNN EPContext pair
-                                  (or separate dir via
-                                   BUZZ_SORTFORMER_V2_COLDSTART_DIR /
-                                   BUZZ_SORTFORMER_V21_COLDSTART_DIR containing
+                                  (or a separate dir via
+                                   BUZZ_SORTFORMER_V2_COLDSTART_DIR containing
                                    model.onnx + model.bin)
 """
 
@@ -59,6 +56,10 @@ OFFSET_THRESHOLD = 0.35
 MERGE_GAP_S = 0.2
 MIN_TURN_S = 0.2
 
+ASSET_SUBDIR = "speaker-id-sortformer-v2-npu"
+ENV_DIR = "BUZZ_SORTFORMER_V2_NPU_DIR"
+ENV_COLDSTART = "BUZZ_SORTFORMER_V2_COLDSTART_DIR"
+
 # Placeholder registry rows for download-on-first-use (same {file, sha256,
 # zip_bytes} shape as SPEAKER_ID_NPU_ASSETS). Empty sha256 / zip_bytes == 0
 # marks a row as unhosted; _ensure_assets() skips downloading until real
@@ -76,35 +77,7 @@ SORTFORMER_V2_NPU_ASSETS = {
     },
 }
 
-SORTFORMER_V21_NPU_ASSETS = {
-    "x2-elite": {
-        "file": "speaker-id-sortformer-v21-npu-x2-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
-    },
-    "x-elite": {
-        "file": "speaker-id-sortformer-v21-npu-x-elite-qairt250.zip",
-        "sha256": "",
-        "zip_bytes": 0,
-    },
-}
-
-_VARIANT_CFG = {
-    "v2": {
-        "subdir": "speaker-id-sortformer-v2-npu",
-        "env_dir": "BUZZ_SORTFORMER_V2_NPU_DIR",
-        "env_coldstart": "BUZZ_SORTFORMER_V2_COLDSTART_DIR",
-        "assets": SORTFORMER_V2_NPU_ASSETS,
-    },
-    "v2.1": {
-        "subdir": "speaker-id-sortformer-v21-npu",
-        "env_dir": "BUZZ_SORTFORMER_V21_NPU_DIR",
-        "env_coldstart": "BUZZ_SORTFORMER_V21_COLDSTART_DIR",
-        "assets": SORTFORMER_V21_NPU_ASSETS,
-    },
-}
-
-_SESSIONS: dict[str, dict] = {}
+_SESSIONS: dict | None = None
 
 
 def _model_root() -> Path:
@@ -112,17 +85,15 @@ def _model_root() -> Path:
     return Path(model_root_dir)
 
 
-def assets_dir(variant: str = "v2") -> Path:
-    cfg = _VARIANT_CFG[variant]
-    override = os.getenv(cfg["env_dir"])
+def assets_dir() -> Path:
+    override = os.getenv(ENV_DIR)
     if override:
         return Path(override)
-    return _model_root() / cfg["subdir"]
+    return _model_root() / ASSET_SUBDIR
 
 
-def _coldstart_onnx_path(variant: str = "v2") -> Path | None:
-    cfg = _VARIANT_CFG[variant]
-    override = os.getenv(cfg["env_coldstart"])
+def _coldstart_onnx_path() -> Path | None:
+    override = os.getenv(ENV_COLDSTART)
     if override:
         cd = Path(override)
         if (cd / "model.onnx").is_file() and (cd / "model.bin").is_file():
@@ -130,13 +101,13 @@ def _coldstart_onnx_path(variant: str = "v2") -> Path | None:
         if (cd / "coldstart.onnx").is_file() and (cd / "coldstart.bin").is_file():
             return cd / "coldstart.onnx"
         return None
-    d = assets_dir(variant)
+    d = assets_dir()
     if (d / "coldstart.onnx").is_file() and (d / "coldstart.bin").is_file():
         return d / "coldstart.onnx"
     return None
 
 
-def is_available(variant: str = "v2") -> bool:
+def is_available() -> bool:
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
@@ -145,32 +116,30 @@ def is_available(variant: str = "v2") -> bool:
             return False
     except Exception:
         return False
-    d = assets_dir(variant)
+    d = assets_dir()
     if not ((d / "model.onnx").is_file() and (d / "model.bin").is_file()):
         return False
-    return _coldstart_onnx_path(variant) is not None
+    return _coldstart_onnx_path() is not None
 
 
-def _ensure_assets(variant: str = "v2") -> bool:
-    """Download-on-first-use for a Sortformer NPU bundle (no-op when present
-    or when the chipset row is still an unhosted placeholder)."""
+def _ensure_assets() -> bool:
+    """Download-on-first-use for the Sortformer v2 NPU bundle (no-op when
+    present or when the chipset row is still an unhosted placeholder)."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
-    assets_map = _VARIANT_CFG[variant]["assets"]
     try:
         from buzz.npu_capability import detected_chipset
         chipset = detected_chipset()
-        if chipset not in assets_map:
+        if chipset not in SORTFORMER_V2_NPU_ASSETS:
             return False
     except Exception:
         return False
-    if is_available(variant):
+    if is_available():
         return True
-    asset = assets_map[chipset]
+    asset = SORTFORMER_V2_NPU_ASSETS[chipset]
     if not asset.get("sha256") or asset.get("zip_bytes", 0) <= 0:
         logging.debug(
-            "Sortformer %s NPU asset row for %s is a placeholder (not hosted yet)",
-            variant,
+            "Sortformer v2 NPU asset row for %s is a placeholder (not hosted yet)",
             chipset,
         )
         return False
@@ -181,7 +150,7 @@ def _ensure_assets(variant: str = "v2") -> bool:
             npu_asset_url,
         )
 
-        d = assets_dir(variant)
+        d = assets_dir()
         os.makedirs(d.parent, exist_ok=True)
         zip_path = str(d.parent / asset["file"])
         if not os.path.isfile(zip_path):
@@ -196,10 +165,10 @@ def _ensure_assets(variant: str = "v2") -> bool:
             return False
     except Exception:
         logging.warning(
-            "Sortformer %s NPU asset provisioning failed", variant, exc_info=True
+            "Sortformer v2 NPU asset provisioning failed", exc_info=True
         )
         return False
-    return is_available(variant)
+    return is_available()
 
 
 def _read_geometry(cold_sess, steady_sess) -> dict:
@@ -239,19 +208,19 @@ def _read_geometry(cold_sess, steady_sess) -> dict:
     }
 
 
-def _sessions(variant: str = "v2") -> dict:
-    if variant in _SESSIONS:
-        return _SESSIONS[variant]
+def _sessions() -> dict:
+    global _SESSIONS
+    if _SESSIONS is not None:
+        return _SESSIONS
     import onnxruntime as ort
     from buzz.npu_capability import get_qnn_ep_devices
 
     devices = get_qnn_ep_devices()
     if not devices:
-        raise RuntimeError(f"No QNN EP devices available for Sortformer {variant} NPU diarizer.")
-    d = assets_dir(variant)
-    cold_path = _coldstart_onnx_path(variant)
+        raise RuntimeError("No QNN EP devices available for the Sortformer v2 NPU diarizer.")
+    cold_path = _coldstart_onnx_path()
     if cold_path is None:
-        raise RuntimeError(f"Missing Sortformer {variant} cold-start NPU context.")
+        raise RuntimeError("Missing Sortformer v2 cold-start NPU context.")
 
     def _open_qnn(path: Path) -> "ort.InferenceSession":
         opts = ort.SessionOptions()
@@ -260,13 +229,13 @@ def _sessions(variant: str = "v2") -> dict:
         return ort.InferenceSession(str(path), sess_options=opts)
 
     cold_sess = _open_qnn(cold_path)
-    steady_sess = _open_qnn(d / "model.onnx")
-    _SESSIONS[variant] = {
+    steady_sess = _open_qnn(assets_dir() / "model.onnx")
+    _SESSIONS = {
         "coldstart": cold_sess,
         "npu": steady_sess,
         "geom": _read_geometry(cold_sess, steady_sess),
     }
-    return _SESSIONS[variant]
+    return _SESSIONS
 
 
 class _SortformerAOSCache:
@@ -443,7 +412,7 @@ def _turns_hysteresis_80ms(
     return [(s, e) for s, e in merged if e - s >= MIN_TURN_S]
 
 
-def _diarize_impl(audio: np.ndarray, sessions: dict, variant: str) -> list[tuple[int, int, int]]:
+def _diarize_impl(audio: np.ndarray, sessions: dict) -> list[tuple[int, int, int]]:
     feats = extract_mel_128(audio)
     total = feats.shape[0]
     if total == 0:
@@ -543,8 +512,7 @@ def _diarize_impl(audio: np.ndarray, sessions: dict, variant: str) -> list[tuple
 
     speaker_ts.sort()
     logging.debug(
-        "Sortformer %s NPU diarization: %d turns across %d speakers",
-        variant,
+        "Sortformer v2 NPU diarization: %d turns across %d speakers",
         len(speaker_ts),
         len(active_slots),
     )
@@ -552,14 +520,11 @@ def _diarize_impl(audio: np.ndarray, sessions: dict, variant: str) -> list[tuple
 
 
 class SortformerNpuDiarizer:
-    """Full-NPU diarizer backend for Sortformer v2 / v2.1 (<=4 speakers)."""
+    """Full-NPU diarizer backend for Sortformer v2 (<=4 speakers)."""
 
-    def __init__(self, variant: str = "v2", device=None) -> None:
-        if variant not in _VARIANT_CFG:
-            raise ValueError(f"Unsupported Sortformer variant: {variant}")
-        self.variant = variant
+    def __init__(self, device=None) -> None:
         self.device = device
-        self._sessions = _sessions(variant)
+        self._sessions = _sessions()
 
     def diarize(self, audio, num_speakers: int | None = None) -> list[tuple[int, int, int]]:
         try:
@@ -568,4 +533,4 @@ class SortformerNpuDiarizer:
                 audio = audio.detach().cpu().numpy().flatten()
         except ImportError:
             audio = np.asarray(audio).flatten()
-        return _diarize_impl(np.asarray(audio, dtype=np.float32), self._sessions, self.variant)
+        return _diarize_impl(np.asarray(audio, dtype=np.float32), self._sessions)

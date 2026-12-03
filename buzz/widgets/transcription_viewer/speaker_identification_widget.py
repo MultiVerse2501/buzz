@@ -810,15 +810,12 @@ class SpeakerIdentificationWidget(QWidget):
         self.msdd_radio.setChecked(True)
         self.nemotron_radio = QRadioButton(_("Nemotron-3"), self)
         self.sortformer_radio = QRadioButton(_("Sortformer v2"), self)
-        self.sortformer_v21_radio = QRadioButton(_("Sortformer v2.1"), self)
         self.diarizer_button_group.addButton(self.msdd_radio)
         self.diarizer_button_group.addButton(self.nemotron_radio)
         self.diarizer_button_group.addButton(self.sortformer_radio)
-        self.diarizer_button_group.addButton(self.sortformer_v21_radio)
         model_selection_layout.addWidget(self.msdd_radio)
         model_selection_layout.addWidget(self.nemotron_radio)
         model_selection_layout.addWidget(self.sortformer_radio)
-        model_selection_layout.addWidget(self.sortformer_v21_radio)
         model_selection_layout.addSpacing(12)
         model_selection_layout.addWidget(QLabel(_("Speakers:"), self))
 
@@ -1083,8 +1080,6 @@ class SpeakerIdentificationWidget(QWidget):
     def _selected_diarizer(self) -> str:
         if self.nemotron_radio.isChecked():
             return "nemotron"
-        if self.sortformer_v21_radio.isChecked():
-            return "sortformer-v2.1"
         if self.sortformer_radio.isChecked():
             return "sortformer"
         return "msdd"
