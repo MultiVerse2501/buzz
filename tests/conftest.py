@@ -271,7 +271,6 @@ _ENGINE_ITEM_RULES = (
     # (nodeid fragment, engines the item needs to run)
     ("tests/model_loader_test.py::TestGetWhisperFilePath", ("whisper",)),
     ("tests/model_loader_test.py::TestTranscriptionModelGetLocalModelPath::test_whisper_file", ("whisper",)),
-    ("tests/cli_test.py::TestCLI::test_cli_multiple_files", ("whisper",)),
     ("tests/recording_transcriber_test.py::TestModelBackends::test_faster_whisper", ("faster_whisper",)),
     ("tests/recording_transcriber_test.py::TestStartWithSilence", ("whisper",)),
     ("tests/recording_transcriber_test.py::TestStartPortAudioError", ("whisper",)),

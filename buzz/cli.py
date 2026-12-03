@@ -44,6 +44,21 @@ class CommandLineDiarizer(enum.Enum):
     SORTFORMER = "sortformer"
 
 
+def available_model_types() -> typing.List[CommandLineModelType]:
+    """The engine choices the CLI offers: the same engines the GUI offers,
+    i.e. those whose ModelType.is_available() is True on this machine."""
+    return [
+        cli_type for cli_type in CommandLineModelType
+        if ModelType[cli_type.name].is_available()
+    ]
+
+
+def default_model_type() -> CommandLineModelType:
+    """The engine the CLI uses when --model-type is not given: the app's
+    default engine, as the GUI's first-run default."""
+    return CommandLineModelType[TranscriptionModel._default_model_type().name]
+
+
 def parse_command_line(app: Application):
     parser = QCommandLineParser()
     try:
@@ -76,9 +91,9 @@ def _add_command_options(parser: QCommandLineParser):
     )
     model_type_option = QCommandLineOption(
         ["m", "model-type"],
-        f"Model type. Allowed: {join_values(CommandLineModelType)}. Default: {CommandLineModelType.WHISPER.value}.",
+        f"Model type. Allowed: {', '.join(t.value for t in available_model_types())}. Default: {default_model_type().value}.",
         "model-type",
-        CommandLineModelType.WHISPER.value,
+        default_model_type().value,
     )
     model_size_option = QCommandLineOption(
         ["s", "model-size"],
@@ -269,6 +284,11 @@ def _handle_add_command(app: Application, parser: QCommandLineParser):
 
     task = parse_enum_option(opts["task"], parser, Task)
     model_type = parse_enum_option(opts["model_type"], parser, CommandLineModelType)
+    if model_type not in available_model_types():
+        raise CommandLineError(
+            f"--model-type {model_type.value} is not available on this machine. "
+            f"Allowed: {', '.join(t.value for t in available_model_types())}."
+        )
     model_size = parse_enum_option(opts["model_size"], parser, WhisperModelSize)
 
     model_path, model = _resolve_model(
