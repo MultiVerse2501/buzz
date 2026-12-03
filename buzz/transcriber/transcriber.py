@@ -13,6 +13,7 @@ from buzz.locale import _
 from buzz.model_loader import TranscriptionModel
 from buzz.paths import safe_filename_component
 from buzz.settings.settings import Settings
+from buzz.transcriber.speaker_diarization_npu import default_diarizer
 
 DEFAULT_WHISPER_TEMPERATURE = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
@@ -204,7 +205,7 @@ class FileTranscriptionTask:
     original_file_path: Optional[str] = None  # Original path before speech extraction
     delete_source_file: bool = False
     identify_speakers: bool = False
-    speaker_diarizer: str = "msdd"
+    speaker_diarizer: str = field(default_factory=default_diarizer)
     speaker_count: Optional[int] = None
     merge_speaker_sentences: bool = True
     url: Optional[str] = None

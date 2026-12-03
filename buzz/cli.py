@@ -12,6 +12,7 @@ from buzz.model_loader import (
     ModelDownloader,
 )
 from buzz.store.keyring_store import get_password, Key
+from buzz.transcriber.speaker_diarization_npu import default_diarizer
 from buzz.transcriber.transcriber import (
     Task,
     FileTranscriptionTask,
@@ -43,9 +44,6 @@ class CommandLineDiarizer(enum.Enum):
     SORTFORMER = "sortformer"
 
 
-DEFAULT_DIARIZER = CommandLineDiarizer.MSDD.value
-
-
 def parse_command_line(app: Application):
     parser = QCommandLineParser()
     try:
@@ -58,6 +56,16 @@ def parse_command_line(app: Application):
 def is_url(path: str) -> bool:
     parsed = urllib.parse.urlparse(path)
     return all([parsed.scheme, parsed.netloc])
+
+
+def resolve_speaker_diarizer(
+    requested: str, explicitly_requested: bool, speaker_count: typing.Optional[int]
+) -> str:
+    """The diarizer a CLI run uses. An exact speaker count given on its own
+    selects MSDD, the one diarizer that honors a count."""
+    if speaker_count is not None and not explicitly_requested:
+        return CommandLineDiarizer.MSDD.value
+    return requested
 
 def _add_command_options(parser: QCommandLineParser):
     task_option = QCommandLineOption(
@@ -114,9 +122,9 @@ def _add_command_options(parser: QCommandLineParser):
     )
     speaker_diarizer_option = QCommandLineOption(
         ["speaker-diarizer"],
-        f"Speaker diarizer algorithm. Allowed: {join_values(CommandLineDiarizer)}. Default: {DEFAULT_DIARIZER}. Implies --identify-speakers.",
+        f"Speaker diarizer algorithm. Allowed: {join_values(CommandLineDiarizer)}. Default: {default_diarizer()}. Implies --identify-speakers.",
         "diarizer",
-        DEFAULT_DIARIZER,
+        default_diarizer(),
     )
     open_ai_access_token_option = QCommandLineOption(
         "openai-token",
@@ -208,8 +216,9 @@ def _add_transcription_tasks(
     output_directory: str = "",
     identify_speakers: bool = False,
     speaker_count: typing.Optional[int] = None,
-    speaker_diarizer: str = DEFAULT_DIARIZER,
+    speaker_diarizer: typing.Optional[str] = None,
 ):
+    speaker_diarizer = speaker_diarizer or default_diarizer()
     for file_path in file_paths:
         path_is_url = is_url(file_path)
         file_transcription_options = FileTranscriptionOptions(
@@ -307,7 +316,11 @@ def _handle_add_command(app: Application, parser: QCommandLineParser):
         except ValueError:
             raise CommandLineError("--speaker-count must be an integer")
 
-    diarizer = parse_enum_option(opts["speaker_diarizer"], parser, CommandLineDiarizer).value
+    diarizer = resolve_speaker_diarizer(
+        parse_enum_option(opts["speaker_diarizer"], parser, CommandLineDiarizer).value,
+        parser.isSet(opts["speaker_diarizer"]),
+        speaker_count,
+    )
 
     _add_transcription_tasks(
         app,

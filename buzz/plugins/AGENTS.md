@@ -296,7 +296,7 @@ or on the transcription itself for folder watch / CLI transcriptions with
 "Identify speakers" on. The viewer shows the saved result when its speaker
 identification dialog is opened again; a new run replaces it. It has:
 
-- `diarizer` (`"msdd"` or `"sortformer"`), `num_speakers` (requested count or
+- `diarizer` (`"msdd"`, `"nemotron"` or `"sortformer"`), `num_speakers` (requested count or
   `null`), `language`.
 - `speaker_turns[]` — `start_time`, `end_time` (ms), `speaker` (`"Speaker 0"`, ...):
   who speaks when, from the diarizer.

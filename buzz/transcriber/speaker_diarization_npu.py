@@ -75,6 +75,9 @@ MIN_TURN_S = 0.2
 CLUSTER_THRESHOLD = 0.45
 MAX_SPEAKERS = 8
 ASSET_SUBDIR = "speaker-id-npu"
+# Chipsets with compiled contexts for the NPU diarizers: x2-elite (HTP v81)
+# and x-elite (HTP v73).
+SUPPORTED_CHIPSETS = ("x2-elite", "x-elite")
 
 # The two compiled contexts this app distributes for MSDD. The decoder is not
 # among them: it runs on the CPU from NVIDIA's checkpoint (MSDD_CHECKPOINT).
@@ -138,17 +141,28 @@ def assets_dir() -> Path:
     return _model_root() / ASSET_SUBDIR
 
 
-def is_available() -> bool:
-    """Both compiled contexts and the prebuilt segmentation are present, on a
-    supported chipset, and not disabled by env. The contexts are pinned to
-    x-elite (HTP v73) and x2-elite (HTP v81)."""
+def npu_diarization_supported() -> bool:
+    """Whether the NPU diarizers can run on this machine: not disabled by
+    BUZZ_DIARIZER_NPU and a chipset with compiled contexts."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
         from buzz.npu_capability import detected_chipset
-        if detected_chipset() not in ("x2-elite", "x-elite"):
-            return False
+        return detected_chipset() in SUPPORTED_CHIPSETS
     except Exception:
+        return False
+
+
+def default_diarizer() -> str:
+    """Nemotron-3 where the NPU diarizers run (Snapdragon machines), upstream's
+    MSDD everywhere else."""
+    return "nemotron" if npu_diarization_supported() else "msdd"
+
+
+def is_available() -> bool:
+    """Both compiled contexts and the prebuilt segmentation are present, on a
+    supported chipset, and not disabled by env."""
+    if not npu_diarization_supported():
         return False
     d = assets_dir()
     return all((d / f).is_file() for f in ASSET_FILES)

@@ -4,7 +4,7 @@ Used by the file import dialog and the folder watch preferences.
 """
 
 import platform
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from PyQt6.QtCore import QSettings, pyqtSignal
@@ -18,9 +18,9 @@ from PyQt6.QtWidgets import (
 )
 
 from buzz.locale import _
+from buzz.transcriber.speaker_diarization_npu import default_diarizer
 
 DIARIZERS = ("msdd", "nemotron", "sortformer")
-DEFAULT_DIARIZER = "msdd"
 
 
 def is_speaker_identification_available() -> bool:
@@ -31,7 +31,7 @@ def is_speaker_identification_available() -> bool:
 @dataclass
 class SpeakerIdentificationOptions:
     identify_speakers: bool = False
-    speaker_diarizer: str = DEFAULT_DIARIZER
+    speaker_diarizer: str = field(default_factory=default_diarizer)
     # None to detect the number of speakers. Only MSDD takes a count.
     speaker_count: Optional[int] = None
     merge_speaker_sentences: bool = True
@@ -46,11 +46,12 @@ class SpeakerIdentificationOptions:
 
     @classmethod
     def load(cls, settings: QSettings) -> "SpeakerIdentificationOptions":
+        default = default_diarizer()
         speaker_diarizer = settings.value(
-            "speaker_diarizer", defaultValue=DEFAULT_DIARIZER, type=str
+            "speaker_diarizer", defaultValue=default, type=str
         )
         if speaker_diarizer not in DIARIZERS:
-            speaker_diarizer = DEFAULT_DIARIZER
+            speaker_diarizer = default
 
         try:
             speaker_count = int(settings.value("speaker_count", ""))

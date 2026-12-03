@@ -13,6 +13,7 @@ from typing import Callable, Dict, List, Optional
 
 from buzz import metadata_cache
 from buzz.locale import _
+from buzz.transcriber.speaker_diarization_npu import default_diarizer
 from buzz.transcriber.transcriber import Segment
 
 # CTC forced alignment keeps back-pointers for every (frame, token) pair it
@@ -115,20 +116,23 @@ def identify_speakers(
     file_path: str,
     segments: List[Segment],
     language: Optional[str] = None,
-    diarizer: str = "msdd",
+    diarizer: Optional[str] = None,
     num_speakers: Optional[int] = None,
     merge_speaker_sentences: bool = True,
     transcription_id=None,
 ) -> List[Segment]:
     """Label ``segments`` with automatic speaker names.
 
-    Runs synchronously on the calling thread. Returns the original segments
+    ``diarizer`` defaults to the machine's default diarizer. Runs
+    synchronously on the calling thread. Returns the original segments
     unchanged if the identification fails, so a transcription is still
     exported when speakers cannot be identified. With a ``transcription_id``
     the data of the run is saved to its metadata cache.
     """
     if not segments:
         return segments
+
+    diarizer = diarizer or default_diarizer()
 
     # Imported here to keep the heavy diarization dependencies out of the
     # startup path of apps that never identify speakers.

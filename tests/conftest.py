@@ -321,12 +321,26 @@ def pytest_collection_modifyitems(config, items):
                 reason="Windows symlink privilege not held (WinError 1314)"))
 
 
+# Upstream tests written against MSDD as the default diarizer. On a machine
+# where the fork's NPU diarizers run, the default is Nemotron-3 (see
+# tests/widgets/speaker_diarizer_default_test.py for that behavior).
+_MSDD_DEFAULT_TEST_ITEMS = (
+    # (nodeid fragment of the file, of the test; "" = the whole file)
+    # these two patch upstream's inline diarizer classes on the identification
+    # worker; the fork's factory dispatch would bypass those mocks
+    ("tests/widgets/speaker_count_test.py", ""),
+    ("tests/widgets/speaker_identification_options_widget_test.py", ""),
+    # the file import dialog remembers its options in the shared test
+    # settings, so every test in the file has to see the same default
+    ("tests/widgets/file_transcriber_widget_test.py", ""),
+    ("tests/widgets/preferences_dialog/folder_watch_preferences_widget_test.py", "::test_speaker_identification_options"),
+)
+
+
 @pytest.fixture(autouse=True)
-def _legacy_diarizer_for_speaker_count_tests(request, monkeypatch):
-    """The speaker_count tests patch upstream's inline diarizer classes on
-    the identification worker; the fork's factory dispatch (NPU diarizer on
-    by default) would bypass those mocks. Run them against the legacy
-    selection path — deterministic on every platform, and the only path
-    those tests actually exercise."""
-    if "speaker_count_test.py" in request.node.nodeid.replace("\\", "/"):
+def _legacy_diarizer_default_for_upstream_tests(request, monkeypatch):
+    """Run upstream's MSDD-default tests against the legacy selection path:
+    deterministic on every platform, and the only path they exercise."""
+    nodeid = request.node.nodeid.replace("\\", "/")
+    if any(file in nodeid and test in nodeid for file, test in _MSDD_DEFAULT_TEST_ITEMS):
         monkeypatch.setenv("BUZZ_DIARIZER_NPU", "0")

@@ -1,8 +1,13 @@
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
-from buzz.cli import CommandLineDiarizer, DEFAULT_DIARIZER
+from buzz.cli import (
+    CommandLineDiarizer,
+    _add_transcription_tasks,
+    resolve_speaker_diarizer,
+)
 from buzz.transcriber import (
     diarizer_nemotron_npu,
     diarizer_sortformer_npu,
@@ -14,10 +19,46 @@ from buzz.widgets.transcriber.speaker_identification_options_widget import (
 
 
 def test_diarizer_choices_include_all_npu_backends():
-    assert DEFAULT_DIARIZER == "msdd"
     expected = ("msdd", "nemotron", "sortformer")
     assert DIARIZERS == expected
     assert tuple(d.value for d in CommandLineDiarizer) == expected
+
+
+@pytest.mark.parametrize(
+    ("npu_disabled", "chipset", "expected"),
+    [
+        ("1", "x2-elite", "nemotron"),
+        ("1", "x-elite", "nemotron"),
+        ("1", "another-chipset", "msdd"),
+        ("1", None, "msdd"),
+        ("0", "x2-elite", "msdd"),
+    ],
+)
+def test_default_diarizer_is_nemotron_only_where_the_npu_diarizers_run(
+    monkeypatch, npu_disabled, chipset, expected
+):
+    monkeypatch.setenv("BUZZ_DIARIZER_NPU", npu_disabled)
+    monkeypatch.setattr("buzz.npu_capability.detected_chipset", lambda: chipset)
+
+    assert speaker_diarization_npu.npu_diarization_supported() is (expected == "nemotron")
+    assert speaker_diarization_npu.default_diarizer() == expected
+
+
+def test_cli_speaker_count_on_its_own_selects_msdd():
+    assert resolve_speaker_diarizer("nemotron", False, 3) == "msdd"
+    assert resolve_speaker_diarizer("nemotron", True, 3) == "nemotron"
+    assert resolve_speaker_diarizer("nemotron", False, None) == "nemotron"
+
+
+def test_cli_tasks_get_the_machine_default_diarizer(monkeypatch):
+    monkeypatch.setenv("BUZZ_DIARIZER_NPU", "1")
+    monkeypatch.setattr("buzz.npu_capability.detected_chipset", lambda: "x2-elite")
+    app = MagicMock()
+
+    _add_transcription_tasks(app, ["a.wav"], "model.bin", MagicMock(), set())
+
+    task = app.add_task.call_args[0][0]
+    assert task.speaker_diarizer == "nemotron"
 
 
 def test_create_diarizer_unknown_raises():

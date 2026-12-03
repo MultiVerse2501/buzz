@@ -66,8 +66,10 @@ Options:
   --speaker-count <count>        Number of speakers in the audio. Implies
                                  --identify-speakers. Cli option available since version 1.4.6.
   --speaker-diarizer <diarizer>  Speaker diarizer algorithm. Allowed: msdd,
-                                 sortformer. Default: msdd. Implies
-                                 --identify-speakers. Cli option available since version 1.4.6.
+                                 nemotron, sortformer. Default: nemotron on
+                                 Snapdragon NPU machines, msdd elsewhere.
+                                 Implies --identify-speakers. Cli option
+                                 available since version 1.4.6.
   --openai-token <token>         OpenAI access token. Use only when
                                  --model-type is openaiapi. Defaults to your
                                  previously saved access token, if one exists.

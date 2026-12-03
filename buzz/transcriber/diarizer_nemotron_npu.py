@@ -20,6 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
+from buzz.transcriber.speaker_diarization_npu import npu_diarization_supported
+
 SR = 16000
 N_FFT = 512
 WIN_LENGTH = 400
@@ -283,13 +285,7 @@ def assets_dir() -> Path:
 
 
 def is_available() -> bool:
-    if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
-        return False
-    try:
-        from buzz.npu_capability import detected_chipset
-        if detected_chipset() not in ("x2-elite", "x-elite"):
-            return False
-    except Exception:
+    if not npu_diarization_supported():
         return False
     d = assets_dir()
     return all((d / f).is_file() for f in ASSET_FILES)

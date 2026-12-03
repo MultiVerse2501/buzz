@@ -204,7 +204,7 @@ class IdentificationWorker(QObject):
         self,
         transcription,
         transcription_service,
-        diarizer="msdd",
+        diarizer: Optional[str] = None,
         num_speakers: Optional[int] = None,
         segments: Optional[list] = None,
         file_path: Optional[str] = None,
@@ -213,7 +213,7 @@ class IdentificationWorker(QObject):
         super().__init__()
         self.transcription = transcription
         self.transcription_service = transcription_service
-        self.diarizer = diarizer
+        self.diarizer = diarizer or speaker_diarization_npu.default_diarizer()
         self.num_speakers = num_speakers
         # Legacy (NeMo) diarizer classes: assigned by _import_libraries when
         # the NeMo stack imports; seeded None here so the guards in
@@ -439,9 +439,9 @@ class IdentificationWorker(QObject):
     def _run_diarization(self, audio_waveform, device):
         import torch
 
-        # Snapdragon machines: the diarization stage runs on the Hexagon NPU
-        # (pyannote segmentation + titanet + MSDD decoder, NeMo-free) when the
-        # assets are present. BUZZ_DIARIZER_NPU=0 forces the legacy path.
+        # Snapdragon machines: the diarization stage uses the NPU diarizers
+        # (MSDD hybrid, Nemotron-3, Sortformer v2; NeMo-free) when their assets
+        # are present. BUZZ_DIARIZER_NPU=0 forces the legacy path.
         diarizer_model = speaker_diarization_npu.create_diarizer(self.diarizer)
         if diarizer_model is not None:
             speaker_ts = diarizer_model.diarize(
@@ -458,6 +458,13 @@ class IdentificationWorker(QObject):
                 "Speaker identification needs either the NPU diarization "
                 f"assets{expected} "
                 "or the NeMo diarization stack (unavailable on this install).")
+        if self.diarizer == "nemotron":
+            # NPU only: unlike MSDD and Sortformer there is no NeMo diarizer
+            # to fall back to
+            raise RuntimeError(
+                "Nemotron-3 diarization runs only on the Snapdragon NPU, and "
+                "its assets are not available on this machine (expected under "
+                f"{speaker_diarization_npu.diarizer_assets_dir('nemotron')}).")
         if self.diarizer == "sortformer" and self._SortformerDiarizer is None:
             raise RuntimeError(
                 "Sortformer diarization requires the NeMo diarization stack "
@@ -809,7 +816,6 @@ class SpeakerIdentificationWidget(QWidget):
 
         self.diarizer_button_group = QButtonGroup(self)
         self.msdd_radio = QRadioButton(_("MSDD"), self)
-        self.msdd_radio.setChecked(True)
         self.nemotron_radio = QRadioButton(_("Nemotron-3"), self)
         self.sortformer_radio = QRadioButton(_("Sortformer v2"), self)
         self.diarizer_button_group.addButton(self.msdd_radio)
@@ -830,6 +836,8 @@ class SpeakerIdentificationWidget(QWidget):
         )
         model_selection_layout.addWidget(self.speaker_count_combo)
         self.msdd_radio.toggled.connect(self._on_diarizer_changed)
+        self._diarizer_radio(speaker_diarization_npu.default_diarizer()).setChecked(True)
+        self._on_diarizer_changed(self.msdd_radio.isChecked())
         model_selection_layout.addStretch()
 
         self.progress_bar = QProgressBar(self)
@@ -1079,6 +1087,13 @@ class SpeakerIdentificationWidget(QWidget):
 
         self.thread.start()
 
+    def _diarizer_radio(self, diarizer: str) -> QRadioButton:
+        return {
+            "msdd": self.msdd_radio,
+            "nemotron": self.nemotron_radio,
+            "sortformer": self.sortformer_radio,
+        }[diarizer]
+
     def _selected_diarizer(self) -> str:
         if self.nemotron_radio.isChecked():
             return "nemotron"
@@ -1319,10 +1334,12 @@ class SpeakerIdentificationWidget(QWidget):
         }
 
         # Start from the settings of that run, the user may change them to
-        # identify the speakers again
-        if data.get("diarizer") == "sortformer":
-            self.sortformer_radio.setChecked(True)
-        else:
+        # identify the speakers again. A record without a known diarizer
+        # keeps the machine's default selection.
+        recorded = data.get("diarizer")
+        if recorded in ("msdd", "nemotron", "sortformer"):
+            self._diarizer_radio(recorded).setChecked(True)
+        if self._selected_diarizer() == "msdd":
             index = self.speaker_count_combo.findData(data.get("num_speakers"))
             if index >= 0:
                 self.speaker_count_combo.setCurrentIndex(index)

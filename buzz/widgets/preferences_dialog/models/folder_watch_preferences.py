@@ -1,11 +1,13 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from PyQt6.QtCore import QSettings
 
+from buzz.transcriber.speaker_diarization_npu import default_diarizer
 from buzz.widgets.preferences_dialog.models.file_transcription_preferences import (
     FileTranscriptionPreferences,
 )
+from buzz.widgets.transcriber.speaker_identification_options_widget import DIARIZERS
 
 
 @dataclass
@@ -16,7 +18,7 @@ class FolderWatchPreferences:
     file_transcription_options: FileTranscriptionPreferences
     delete_processed_files: bool = False
     identify_speakers: bool = False
-    speaker_diarizer: str = "msdd"
+    speaker_diarizer: str = field(default_factory=default_diarizer)
     speaker_count: Optional[int] = None
     merge_speaker_sentences: bool = True
 
@@ -48,9 +50,10 @@ class FolderWatchPreferences:
         identify_value = settings.value("identify_speakers", False)
         identify_speakers = False if identify_value == "false" else bool(identify_value)
 
-        speaker_diarizer = settings.value("speaker_diarizer", defaultValue="msdd", type=str)
-        if speaker_diarizer not in ("msdd", "sortformer"):
-            speaker_diarizer = "msdd"
+        default = default_diarizer()
+        speaker_diarizer = settings.value("speaker_diarizer", defaultValue=default, type=str)
+        if speaker_diarizer not in DIARIZERS:
+            speaker_diarizer = default
 
         speaker_count_value = settings.value("speaker_count", "")
         try:

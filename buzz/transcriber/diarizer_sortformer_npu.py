@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from buzz.transcriber.diarizer_nemotron_npu import extract_mel_128
+from buzz.transcriber.speaker_diarization_npu import npu_diarization_supported
 
 SR = 16000
 CHUNK_LEN = 124
@@ -108,13 +109,7 @@ def _coldstart_onnx_path() -> Path | None:
 
 
 def is_available() -> bool:
-    if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
-        return False
-    try:
-        from buzz.npu_capability import detected_chipset
-        if detected_chipset() not in ("x2-elite", "x-elite"):
-            return False
-    except Exception:
+    if not npu_diarization_supported():
         return False
     d = assets_dir()
     if not ((d / "model.onnx").is_file() and (d / "model.bin").is_file()):
