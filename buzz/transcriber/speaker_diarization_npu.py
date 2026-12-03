@@ -1,29 +1,35 @@
-"""NPU speaker diarization (Track O/O2) — the ARM64 backend for the speaker
-identification worker's diarization stage.
+"""Speaker diarization on the Snapdragon NPU for the MSDD algorithm — the
+ARM64 backend for the speaker identification worker's diarization stage.
 
-Replaces the NeMo MSDD path on Snapdragon machines with three QNN contexts
-running through the app's pinned ORT-QNN runtime (onnxruntime-qnn wheel,
-QAIRT 2.50.40):
+MSDD runs as a hybrid through the app's pinned ORT-QNN runtime
+(onnxruntime-qnn wheel, QAIRT 2.50.40) plus one CPU model:
 
   1. pyannote segmentation (Qualcomm AI Hub prebuilt, release v0.66.0)
      — speech/slot activity, waveform-in [32,1,80000] -> [32,293,7]
   2. titanet_large speaker embedding (compiled from the same weights the
      NeMo MSDD path uses) — [32,80,150] mel + length -> [32,192]
-  3. MSDD decoder, reconstructed from the bare NGC checkpoint (no NeMo)
-     — [1,50,5,192] + [1,5,192,2] -> per-frame 2-speaker probabilities
+  3. MSDD decoder on the CPU, from NVIDIA's unmodified diar_msdd_telephonic
+     checkpoint (buzz.transcriber.msdd_decoder) — [B,50,5,192] +
+     [B,5,192,2] -> per-frame 2-speaker probabilities
+
+The decoder is not distributed with the app. Its checkpoint carries no
+license to redistribute a compiled derivative, so the user's machine fetches
+NVIDIA's own archive from NGC on first use, the way upstream Buzz's NeMo path
+does.
 
 Orchestration (NeMo-free, plan P3-speaker-id-arm64.md §17): activity →
 multiscale titanet embeddings (5 scales, batch-32) → base-scale clustering
 (natural k, capped, dense-remapped) → per-scale per-cluster profiles →
 MSDD per speaker pair → max-over-pairs merge → per-speaker turns.
 
-Assets (compiled contexts + the prebuilt segmentation context) live in
+Assets (the two compiled contexts + the prebuilt segmentation context) live in
 `<model_root>/speaker-id-npu/` (or `BUZZ_SPEAKER_ID_NPU_DIR`):
 
   segmentation.bin                  pyannote context (raw QNN blob)
   segmentation.metadata.json        its I/O contract (wrapper building)
   titanet.onnx / titanet.bin        EPContext pair (batch-32)
-  msdd.onnx / msdd.bin              EPContext pair
+  diar_msdd_telephonic.nemo         NVIDIA's checkpoint, fetched from NGC on
+                                    first MSDD use (not part of the bundle)
 
 Download-at-first-use rides the P3 GitHub-Releases hosting decision; until
 then the directory is provisioned out-of-band. All NPU sessions are opened
@@ -60,6 +66,7 @@ N_MELS = 80
 BASE_WIN = 0.5              # MSDD finest scale (s)
 BASE_SHIFT = 0.25           # base-frame duration (s)
 SEQ_T = 50                  # MSDD window (base frames)
+DECODER_BATCH = 64          # decoder windows per CPU forward pass
 SCALES = (1.5, 1.25, 1.0, 0.75, 0.5)
 BIN_THRESHOLD = 0.5
 SPEECH_THRESHOLD = 0.3
@@ -69,33 +76,51 @@ CLUSTER_THRESHOLD = 0.45
 MAX_SPEAKERS = 8
 ASSET_SUBDIR = "speaker-id-npu"
 
+# The two compiled contexts this app distributes for MSDD. The decoder is not
+# among them: it runs on the CPU from NVIDIA's checkpoint (MSDD_CHECKPOINT).
 ASSET_FILES = ("segmentation.bin", "segmentation.metadata.json",
-               "titanet.onnx", "titanet.bin", "msdd.onnx", "msdd.bin")
+               "titanet.onnx", "titanet.bin")
+# Files earlier releases provisioned into the asset directory for the compiled
+# decoder; no longer used.
+RETIRED_DECODER_FILES = ("msdd.onnx", "msdd.bin")
 
-# Registry rows for the trio bundle, one per chipset — native context per
-# zip (x2-elite = our v81 compiles titanet j5788x7vp / MSDD jp422dzqg plus
-# the Qualcomm v81 prebuilt segmentation; x-elite = the 2026-11-23 v73
-# cloud compiles plus the v73 prebuilt segmentation). The app's
-# speaker-id-npu/ dir stays single: the chipset only picks WHICH zip
-# downloads or gets copied in. Same {file, sha256, zip_bytes} pinning as
-# WHISPER_NPU_ASSETS, served from the fork's npu-assets release. This
-# chipset-specific packaging is temporary — the long-term aim is hosting
-# these blobs on Hugging Face.
+# NVIDIA's unmodified diar_msdd_telephonic checkpoint, fetched from NGC on
+# first MSDD use. The .nemo is a gzipped tar (model_config.yaml +
+# model_weights.ckpt); only the msdd.* weights are read.
+MSDD_CHECKPOINT = {
+    "url": ("https://api.ngc.nvidia.com/v2/models/nvidia/nemo/"
+            "diar_msdd_telephonic/versions/1.0.1/files/diar_msdd_telephonic.nemo"),
+    "file": "diar_msdd_telephonic.nemo",
+    "sha256": "450f6bd279a3f78348f6e883359f9b3b34687dbd15814fd0f10e446ca0f708f6",
+    "bytes": 107609008,
+}
+
+# Registry rows for the bundle, one per chipset — native context per
+# zip (x2-elite = our v81 titanet compile j5788x7vp plus the Qualcomm v81
+# prebuilt segmentation; x-elite = the 2026-11-23 v73 cloud compile plus the
+# v73 prebuilt segmentation). The app's speaker-id-npu/ dir stays single: the
+# chipset only picks WHICH zip downloads or gets copied in. Same {file,
+# sha256, zip_bytes} pinning as WHISPER_NPU_ASSETS, served from the fork's
+# npu-assets release. This chipset-specific packaging is temporary — the
+# long-term aim is hosting these blobs on Hugging Face.
+# Placeholder values (empty sha256 / zip_bytes == 0) mark a row as unhosted;
+# _ensure_assets() skips downloading until real release hashes are populated.
 SPEAKER_ID_NPU_ASSETS = {
     "x2-elite": {
-        "file": "speaker-id-npu-x2-elite-qairt250.zip",
-        "sha256": "16bd7bfa38522405b938b392e93b71b38ea9d90b1fd78b444858b4841636ce2a",
-        "zip_bytes": 109853171,
+        "file": "speaker-id-npu-duo-x2-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
     },
     "x-elite": {
-        "file": "speaker-id-npu-x-elite-qairt250.zip",
-        "sha256": "b4f60ec087a730901be1b6062dde57d6f352f3a88b993a61d8b350b40b17905b",
-        "zip_bytes": 102169071,
+        "file": "speaker-id-npu-duo-x-elite-qairt250.zip",
+        "sha256": "",
+        "zip_bytes": 0,
     },
 }
 
 _ASSETS_CHECKED = False
 _SESSIONS = None            # {name: InferenceSession} (cached)
+_DECODER = None             # the CPU MSDD decoder (cached)
 
 
 # --- assets ---------------------------------------------------------------------
@@ -114,9 +139,9 @@ def assets_dir() -> Path:
 
 
 def is_available() -> bool:
-    """All three model artifacts present, on a supported chipset, and not
-    disabled by env. The compiled contexts are pinned to x-elite (HTP v73)
-    and x2-elite (HTP v81)."""
+    """Both compiled contexts and the prebuilt segmentation are present, on a
+    supported chipset, and not disabled by env. The contexts are pinned to
+    x-elite (HTP v73) and x2-elite (HTP v81)."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
@@ -130,10 +155,11 @@ def is_available() -> bool:
 
 
 def _ensure_assets() -> bool:
-    """Download-on-first-use for the trio bundle (no-op when the six files
-    are present). Only attempts on a supported chipset with the NPU
-    diarizer enabled, downloading the detected chipset's zip row; failures
-    return False and callers treat the NPU path as unavailable."""
+    """Download-on-first-use for the MSDD bundle (no-op when the files are
+    present or when the chipset row is still an unhosted placeholder). Only
+    attempts on a supported chipset with the NPU diarizer enabled, downloading
+    the detected chipset's zip row; failures return False and callers treat
+    the NPU path as unavailable."""
     if os.getenv("BUZZ_DIARIZER_NPU", "1") == "0":
         return False
     try:
@@ -146,6 +172,12 @@ def _ensure_assets() -> bool:
     if all((assets_dir() / f).is_file() for f in ASSET_FILES):
         return True
     asset = SPEAKER_ID_NPU_ASSETS[chipset]
+    if not asset.get("sha256") or asset.get("zip_bytes", 0) <= 0:
+        logging.debug(
+            "Speaker-ID NPU asset row for %s is a placeholder (not hosted yet)",
+            chipset,
+        )
+        return False
     try:
         from buzz.model_loader import (download_npu_asset_zip,
                                        extract_npu_asset_zip, npu_asset_url)
@@ -167,8 +199,56 @@ def _ensure_assets() -> bool:
     return is_available()
 
 
+def ensure_msdd_checkpoint() -> Path | None:
+    """The path of NVIDIA's diar_msdd_telephonic checkpoint inside the asset
+    directory, fetched from NGC on first use. None when the download failed
+    or the file does not match its pin."""
+    path = assets_dir() / MSDD_CHECKPOINT["file"]
+    if path.is_file():
+        return path
+
+    from buzz.model_loader import download_npu_asset_zip
+
+    logging.info("Fetching NVIDIA diar_msdd_telephonic from NGC "
+                 "(%.0f MB)", MSDD_CHECKPOINT["bytes"] / 1e6)
+    if not download_npu_asset_zip(MSDD_CHECKPOINT["url"], str(path),
+                                  MSDD_CHECKPOINT["sha256"],
+                                  MSDD_CHECKPOINT["bytes"]):
+        return None
+    return path
+
+
+def _decoder():
+    """The CPU MSDD decoder, loaded once per process."""
+    global _DECODER
+    if _DECODER is None:
+        from buzz.transcriber.msdd_decoder import MsddDecoder
+
+        checkpoint = ensure_msdd_checkpoint()
+        if checkpoint is None:
+            raise RuntimeError(
+                "MSDD needs NVIDIA's diar_msdd_telephonic checkpoint, which "
+                f"could not be fetched from NGC into {assets_dir()}. Check "
+                "the network connection and try again.")
+        _DECODER = MsddDecoder.load(checkpoint)
+    return _DECODER
+
+
+def _remove_retired_decoder() -> None:
+    """Drop the compiled decoder files that earlier releases provisioned into
+    the app-managed asset directory; the decoder runs on the CPU now. An
+    env-overridden directory is never touched."""
+    if os.getenv("BUZZ_SPEAKER_ID_NPU_DIR"):
+        return
+    for name in RETIRED_DECODER_FILES:
+        try:
+            (assets_dir() / name).unlink()
+        except OSError:
+            pass
+
+
 def _sessions() -> dict:
-    """Open the three QNN sessions lazily (cached for the process)."""
+    """Open the two QNN sessions lazily (cached for the process)."""
     global _SESSIONS, _ASSETS_CHECKED
     if _SESSIONS is not None:
         return _SESSIONS
@@ -185,8 +265,7 @@ def _sessions() -> dict:
     if not is_available():
         raise RuntimeError(
             "NPU speaker diarization assets are missing from "
-            f"{d} (expected segmentation.bin, titanet.onnx/.bin, "
-            "msdd.onnx/.bin).")
+            f"{d} (expected segmentation.bin, titanet.onnx/.bin).")
 
     def sess(path: Path) -> "ort.InferenceSession":
         opts = ort.SessionOptions()
@@ -197,7 +276,6 @@ def _sessions() -> dict:
     _SESSIONS = {
         "segmentation": sess(_segmentation_wrapper(d)),
         "titanet": sess(d / "titanet.onnx"),
-        "msdd": sess(d / "msdd.onnx"),
     }
     _ASSETS_CHECKED = True
     return _SESSIONS
@@ -533,7 +611,8 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
                 # clusters have no decisive-majority windows at coarse scales)
                 prof[si, c_idx] = base_cent[c_idx]
 
-    # 5. MSDD decoder per speaker pair; speaker-s prob = max over pairs
+    # 5. MSDD decoder per speaker pair; speaker s's prob = max over pairs.
+    #    Every (pair, window) goes through the CPU decoder, a batch at a time.
     n_base = int(np.floor((dur - BASE_WIN) / BASE_SHIFT)) + 1
     win_of_frame = {}
     for si, s in enumerate(SCALES):
@@ -544,33 +623,47 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
             arr[f] = int(np.clip(round((center - s / 2) / (s / 2)), 0, max(n_w - 1, 0)))
         win_of_frame[si] = arr
     speaker_probs = np.zeros((max(n_base, 1), k), np.float32)
-    for pi in range(k):
-        for pj in range(pi + 1, k):
-            ms_avg = np.zeros((1, len(SCALES), 192, 2), np.float32)
-            ms_avg[0, :, :, 0] = prof[:, pi, :]
-            ms_avg[0, :, :, 1] = prof[:, pj, :]
-            for w0 in range(0, n_base, SEQ_T):
-                seq = np.zeros((SEQ_T, len(SCALES), 192), np.float32)
-                any_valid = False
-                for f_local in range(SEQ_T):
-                    f = w0 + f_local
-                    if f >= n_base:
-                        break
-                    for si, s in enumerate(SCALES):
-                        wi = int(win_of_frame[si][f])
-                        if wi in ms_embs[s]:
-                            seq[f_local, si] = ms_embs[s][wi]
-                            any_valid = True
-                if not any_valid:
-                    continue
-                preds = sessions["msdd"].run(
-                    ["output_0"], {"ms_emb_seq": seq[None],
-                                   "ms_avg_embs": ms_avg})[0][0]
-                lo, hi = w0, min(w0 + SEQ_T, n_base)
-                speaker_probs[lo:hi, pi] = np.maximum(
-                    speaker_probs[lo:hi, pi], preds[:hi - lo, 0])
-                speaker_probs[lo:hi, pj] = np.maximum(
-                    speaker_probs[lo:hi, pj], preds[:hi - lo, 1])
+
+    def decoder_inputs():
+        """(pi, pj, lo, hi, seq, avg) for every speaker pair and window that
+        holds at least one embedded frame."""
+        for pi in range(k):
+            for pj in range(pi + 1, k):
+                ms_avg = np.zeros((len(SCALES), 192, 2), np.float32)
+                ms_avg[:, :, 0] = prof[:, pi, :]
+                ms_avg[:, :, 1] = prof[:, pj, :]
+                for w0 in range(0, n_base, SEQ_T):
+                    seq = np.zeros((SEQ_T, len(SCALES), 192), np.float32)
+                    any_valid = False
+                    for f_local in range(SEQ_T):
+                        f = w0 + f_local
+                        if f >= n_base:
+                            break
+                        for si, s in enumerate(SCALES):
+                            wi = int(win_of_frame[si][f])
+                            if wi in ms_embs[s]:
+                                seq[f_local, si] = ms_embs[s][wi]
+                                any_valid = True
+                    if any_valid:
+                        yield pi, pj, w0, min(w0 + SEQ_T, n_base), seq, ms_avg
+
+    def run_decoder(batch) -> None:
+        preds = sessions["decoder"].predict(np.stack([b[4] for b in batch]),
+                                            np.stack([b[5] for b in batch]))
+        for (pi, pj, lo, hi, _, _), p in zip(batch, preds):
+            speaker_probs[lo:hi, pi] = np.maximum(
+                speaker_probs[lo:hi, pi], p[:hi - lo, 0])
+            speaker_probs[lo:hi, pj] = np.maximum(
+                speaker_probs[lo:hi, pj], p[:hi - lo, 1])
+
+    batch = []
+    for item in decoder_inputs():
+        batch.append(item)
+        if len(batch) == DECODER_BATCH:
+            run_decoder(batch)
+            batch = []
+    if batch:
+        run_decoder(batch)
 
     if os.getenv("BUZZ_DIARIZER_NPU_DEBUG"):
         _u = base_emb / np.maximum(np.linalg.norm(base_emb, axis=1, keepdims=True), 1e-9)
@@ -613,22 +706,26 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
 
 
 class NpuDiarizer:
-    """The NPU backend shaped like upstream's diarizer wrappers
-    (whisper_diarization.diarization.MSDDDiarizer / SortformerDiarizer):
-    construct with the target device — which opens and validates the three
-    QNN contexts, failing fast exactly like the NeMo wrappers' model
-    construction — then .diarize(audio, num_speakers) -> [(start_ms,
-    end_ms, spk_1based)]. `audio` accepts the same torch tensor (1, N)
-    float32 16 kHz the widget hands the NeMo wrappers, or a numpy array.
+    """The MSDD backend shaped like upstream's diarizer wrapper
+    (whisper_diarization.diarization.MSDDDiarizer): construct with the target
+    device — which opens and validates the two QNN contexts and loads the CPU
+    decoder, failing fast exactly like the NeMo wrapper's model construction —
+    then .diarize(audio, num_speakers) -> [(start_ms, end_ms, spk_1based)].
+    `audio` accepts the same torch tensor (1, N) float32 16 kHz the widget
+    hands the NeMo wrapper, or a numpy array.
 
-    Sessions are cached per process: a second NpuDiarizer instance reuses
-    the already-open contexts."""
+    Sessions and the decoder are cached per process: a second NpuDiarizer
+    instance reuses the ones already open."""
 
     def __init__(self, device=None):
-        # `device` mirrors the NeMo wrappers' signature; the NPU is selected
-        # by the QNN runtime, so it is intentionally ignored.
+        # `device` mirrors the NeMo wrapper's signature; the NPU is selected
+        # by the QNN runtime and the decoder always runs on the CPU, so it is
+        # intentionally ignored.
         self.device = device
-        self._sessions = _sessions()
+        sessions = _sessions()
+        sessions["decoder"] = _decoder()
+        self._sessions = sessions
+        _remove_retired_decoder()
 
     def diarize(self, audio, num_speakers: int | None = None) -> list:
         try:
@@ -672,6 +769,20 @@ def create_diarizer(diarizer_name: str):
     raise RuntimeError(
         f"The {diarizer_name} diarizer has no NPU implementation. "
         "Supported NPU diarizers: msdd, nemotron, sortformer.")
+
+
+def diarizer_assets_dir(diarizer_name: str) -> Path | None:
+    """Where the NPU assets of ``diarizer_name`` are expected, for error
+    messages. None for a diarizer without an NPU implementation."""
+    if diarizer_name == "msdd":
+        return assets_dir()
+    if diarizer_name == "nemotron":
+        from buzz.transcriber import diarizer_nemotron_npu
+        return diarizer_nemotron_npu.assets_dir()
+    if diarizer_name == "sortformer":
+        from buzz.transcriber import diarizer_sortformer_npu
+        return diarizer_sortformer_npu.assets_dir()
+    return None
 
 
 def create_emissions_provider():

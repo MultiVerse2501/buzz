@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from buzz.cli import CommandLineDiarizer, DEFAULT_DIARIZER
@@ -73,3 +75,72 @@ def test_placeholder_asset_rows_skip_download(monkeypatch, tmp_path):
     monkeypatch.setattr("buzz.model_loader.download_npu_asset_zip", _forbid_download)
     assert diarizer_nemotron_npu._ensure_assets() is False
     assert diarizer_sortformer_npu._ensure_assets() is False
+
+
+def test_msdd_assets_exclude_the_compiled_decoder():
+    assert set(speaker_diarization_npu.ASSET_FILES) == {
+        "segmentation.bin", "segmentation.metadata.json", "titanet.onnx",
+        "titanet.bin",
+    }
+    for row in speaker_diarization_npu.SPEAKER_ID_NPU_ASSETS.values():
+        assert "-duo-" in row["file"]
+
+
+def test_diarizer_assets_dir_names_each_backends_own_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("BUZZ_SPEAKER_ID_NPU_DIR", str(tmp_path / "msdd"))
+    monkeypatch.setenv("BUZZ_NEMOTRON_NPU_DIR", str(tmp_path / "nemotron"))
+    monkeypatch.setenv("BUZZ_SORTFORMER_V2_NPU_DIR", str(tmp_path / "sortformer"))
+
+    assert speaker_diarization_npu.diarizer_assets_dir("msdd") == tmp_path / "msdd"
+    assert speaker_diarization_npu.diarizer_assets_dir("nemotron") == tmp_path / "nemotron"
+    assert speaker_diarization_npu.diarizer_assets_dir("sortformer") == tmp_path / "sortformer"
+    assert speaker_diarization_npu.diarizer_assets_dir("unknown") is None
+
+
+def test_ensure_msdd_checkpoint_fetches_the_ngc_original_once(monkeypatch, tmp_path):
+    monkeypatch.setenv("BUZZ_SPEAKER_ID_NPU_DIR", str(tmp_path))
+    calls = []
+
+    def fake_download(url, path, sha256, size):
+        calls.append((url, Path(path), sha256, size))
+        Path(path).write_bytes(b"nemo")
+        return True
+
+    monkeypatch.setattr("buzz.model_loader.download_npu_asset_zip", fake_download)
+    expected = tmp_path / "diar_msdd_telephonic.nemo"
+    pin = speaker_diarization_npu.MSDD_CHECKPOINT
+
+    assert speaker_diarization_npu.ensure_msdd_checkpoint() == expected
+    assert speaker_diarization_npu.ensure_msdd_checkpoint() == expected
+    assert calls == [(pin["url"], expected, pin["sha256"], pin["bytes"])]
+
+
+def test_ensure_msdd_checkpoint_reports_a_failed_fetch(monkeypatch, tmp_path):
+    monkeypatch.setenv("BUZZ_SPEAKER_ID_NPU_DIR", str(tmp_path))
+    monkeypatch.setattr("buzz.model_loader.download_npu_asset_zip", lambda *args: False)
+
+    assert speaker_diarization_npu.ensure_msdd_checkpoint() is None
+
+
+def test_retired_decoder_files_are_removed_from_the_managed_dir(monkeypatch, tmp_path):
+    monkeypatch.delenv("BUZZ_SPEAKER_ID_NPU_DIR", raising=False)
+    monkeypatch.setattr("buzz.model_loader.model_root_dir", str(tmp_path))
+    assets = tmp_path / "speaker-id-npu"
+    assets.mkdir()
+    for name in ("msdd.onnx", "msdd.bin", "titanet.bin"):
+        (assets / name).write_bytes(b"x")
+
+    speaker_diarization_npu._remove_retired_decoder()
+
+    assert [p.name for p in assets.iterdir()] == ["titanet.bin"]
+
+
+def test_retired_decoder_files_stay_in_an_overridden_dir(monkeypatch, tmp_path):
+    override = tmp_path / "custom"
+    override.mkdir()
+    (override / "msdd.bin").write_bytes(b"x")
+    monkeypatch.setenv("BUZZ_SPEAKER_ID_NPU_DIR", str(override))
+
+    speaker_diarization_npu._remove_retired_decoder()
+
+    assert (override / "msdd.bin").is_file()

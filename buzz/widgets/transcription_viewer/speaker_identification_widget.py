@@ -452,9 +452,11 @@ class IdentificationWorker(QObject):
                     "No speech segments were detected in this recording.")
             return speaker_ts
         if self._MSDDDiarizer is None:
+            expected_dir = speaker_diarization_npu.diarizer_assets_dir(self.diarizer)
+            expected = f" (expected under {expected_dir})" if expected_dir else ""
             raise RuntimeError(
                 "Speaker identification needs either the NPU diarization "
-                f"assets (expected under {speaker_diarization_npu.assets_dir()}) "
+                f"assets{expected} "
                 "or the NeMo diarization stack (unavailable on this install).")
         if self.diarizer == "sortformer" and self._SortformerDiarizer is None:
             raise RuntimeError(
