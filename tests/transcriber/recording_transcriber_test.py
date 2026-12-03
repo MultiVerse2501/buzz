@@ -1,19 +1,115 @@
+import importlib.machinery
+import importlib.util
 import os
+import re
 import sys
 import time
+import types
 import numpy as np
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
 from PyQt6.QtCore import QThread
 
 from buzz.locale import _
 from buzz.assets import APP_BASE_DIR
 from buzz.model_loader import TranscriptionModel, ModelType, WhisperModelSize
+from buzz.transcriber import recording_transcriber
 from buzz.transcriber.recording_transcriber import RecordingTranscriber
 from buzz.transcriber.transcriber import TranscriptionOptions, Task
 from buzz.settings.recording_transcriber_mode import RecordingTranscriberMode
 from tests.mock_sounddevice import MockSoundDevice
 from tests.model_loader import get_model_path
+
+
+def _make_transcriber(model_type: ModelType) -> RecordingTranscriber:
+    transcription_options = TranscriptionOptions(
+        model=TranscriptionModel(model_type=model_type),
+        language="en",
+        task=Task.TRANSCRIBE,
+    )
+    with patch("sounddevice.check_input_settings"):
+        return RecordingTranscriber(
+            transcription_options=transcription_options,
+            input_device_index=0,
+            sample_rate=16000,
+            model_path="/fake/path",
+            sounddevice=MockSoundDevice(),
+        )
+
+
+class TestOptionalEngines:
+    """whisper and faster_whisper are probed when their engine is selected;
+    a missing dependency becomes a clear error naming a working engine."""
+
+    @pytest.fixture(autouse=True)
+    def stub_libraries(self):
+        # _load_model imports torch and buzz.transformers_whisper inside the
+        # function; stand in stubs so neither the real library nor
+        # transformers is loaded by these tests. torch carries a real module
+        # spec because transformers looks one up for it on import.
+        torch = types.ModuleType("torch")
+        torch.__spec__ = importlib.machinery.ModuleSpec("torch", loader=None)
+        torch.cuda = MagicMock(is_available=MagicMock(return_value=False))
+        transformers_whisper = types.ModuleType("buzz.transformers_whisper")
+        transformers_whisper.TransformersTranscriber = MagicMock()
+        stubs = {"torch": torch, "buzz.transformers_whisper": transformers_whisper}
+        with patch.dict(sys.modules, stubs):
+            yield
+
+    @pytest.mark.parametrize(
+        ("model_type", "engine_name", "reason"),
+        [
+            (ModelType.WHISPER, "Whisper (OpenAI)", "tiktoken"),
+            (ModelType.FASTER_WHISPER, "Faster whisper", "ctranslate2"),
+        ],
+    )
+    def test_missing_engine_raises_a_clear_error(
+        self, model_type, engine_name, reason
+    ):
+        transcriber = _make_transcriber(model_type)
+
+        with patch.object(recording_transcriber, "_load_engine", return_value=None), \
+             patch("buzz.transcriber.recording_transcriber.cuda_works", return_value=False):
+            with pytest.raises(ImportError, match=re.escape(engine_name)) as excinfo:
+                transcriber._load_model()
+
+        assert reason in str(excinfo.value)
+        assert "Whisper.cpp" in str(excinfo.value)
+
+    def test_engine_is_imported_only_when_its_engine_is_selected(self):
+        transcriber = _make_transcriber(ModelType.FASTER_WHISPER)
+        fake = MagicMock()
+
+        with patch.object(recording_transcriber, "_load_engine", return_value=fake) as load, \
+             patch("buzz.transcriber.recording_transcriber.cuda_works", return_value=False):
+            transcriber._load_model()
+
+        load.assert_called_once_with("faster_whisper")
+        assert fake.WhisperModel.called
+
+    def test_other_engines_never_probe_the_optional_imports(self):
+        transcriber = _make_transcriber(ModelType.HUGGING_FACE)
+
+        with patch.object(recording_transcriber, "_load_engine") as load:
+            transcriber._load_model()
+
+        load.assert_not_called()
+
+    def test_module_import_loads_no_engine(self):
+        heavy = ("torch", "whisper", "faster_whisper", "stable_whisper")
+        already = set(sys.modules)
+
+        with patch.dict(sys.modules, {name: None for name in heavy}):
+            # A None entry makes an import of that name raise ImportError,
+            # so this fails if the module pulls any engine at import time.
+            spec = importlib.util.find_spec("buzz.transcriber.recording_transcriber")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+
+        assert module.whisper is None
+        assert module.faster_whisper is None
+        assert not set(sys.modules) - already
 
 
 class TestAmplitude:

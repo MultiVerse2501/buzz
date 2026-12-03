@@ -1,4 +1,5 @@
 import datetime
+import importlib
 import logging
 import platform
 import os
@@ -32,6 +33,33 @@ from buzz.model_loader import ModelType, map_language_to_mms
 from buzz.settings.settings import Settings
 from buzz.transcriber.transcriber import TranscriptionOptions, Task, DEFAULT_WHISPER_TEMPERATURE
 from buzz.settings.recording_transcriber_mode import RecordingTranscriberMode
+
+# whisper and faster_whisper depend on packages without wheels for every
+# architecture (Windows on ARM64: tiktoken, ctranslate2), so they are probed
+# the first time their engine is selected. A failed probe leaves the name
+# bound to None and _load_model raises a clear error instead of a raw
+# ModuleNotFoundError. Nothing is imported until an engine asks for it.
+whisper = None
+faster_whisper = None
+
+
+def _load_engine(name: str):
+    """Import an optional transcription engine, or return None when its
+    dependencies are missing on this machine."""
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+def _ensure_engine_available(module, engine_name: str, reason: str) -> None:
+    """Fail a recording that selected an engine whose dependencies are
+    unavailable on this machine (see _load_engine)."""
+    if module is None:
+        raise ImportError(
+            f"The {engine_name} engine is unavailable on this machine: "
+            f"{reason}. Use the Whisper.cpp engine instead."
+        )
 
 
 class RecordingTranscriber(QObject):
@@ -222,13 +250,21 @@ class RecordingTranscriber(QObject):
             logging.debug(f"CUDA version detected: {torch.version.cuda}")
 
         if self.transcription_options.model.model_type == ModelType.WHISPER:
-            import whisper
+            global whisper
+            whisper = whisper or _load_engine("whisper")
+            _ensure_engine_available(
+                whisper, "Whisper (OpenAI)",
+                "tiktoken does not provide wheels for this architecture")
 
             device = "cuda" if use_cuda else "cpu"
             return whisper.load_model(model_path, device=device)
 
         if self.transcription_options.model.model_type == ModelType.FASTER_WHISPER:
-            import faster_whisper
+            global faster_whisper
+            faster_whisper = faster_whisper or _load_engine("faster_whisper")
+            _ensure_engine_available(
+                faster_whisper, "Faster whisper",
+                "ctranslate2 does not provide wheels for this architecture")
 
             model_root_dir = user_cache_dir("Buzz")
             model_root_dir = os.path.join(model_root_dir, "models")
@@ -286,8 +322,6 @@ class RecordingTranscriber(QObject):
         return self._transcribe_via_api(samples, initial_prompt)
 
     def _transcribe_whisper(self, samples, model, initial_prompt):
-        import whisper
-
         assert isinstance(model, whisper.Whisper)
         return model.transcribe(
             audio=samples,
@@ -300,8 +334,6 @@ class RecordingTranscriber(QObject):
         )
 
     def _transcribe_faster_whisper(self, samples, model, initial_prompt):
-        import faster_whisper
-
         assert isinstance(model, faster_whisper.WhisperModel)
         segments, _ = model.transcribe(
             audio=samples,
