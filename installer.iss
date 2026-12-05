@@ -11,7 +11,7 @@
 #define VersionFile FileRead(FileOpen("buzz\__version__.py"))
 #define VerStart Pos('VERSION = "', VersionFile) + 11
 ; Version string up to the closing quote (len>5 for pre-releases, e.g.
-; "1.4.6-alpha.1" — the old fixed 5-char Copy only handled x.y.z).
+; "1.4.6-alpha.2" — the old fixed 5-char Copy only handled x.y.z).
 #define AppVersion Copy(VersionFile, VerStart, RPos('"', VersionFile) - VerStart)
 
 [Setup]
