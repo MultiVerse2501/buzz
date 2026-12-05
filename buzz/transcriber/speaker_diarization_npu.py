@@ -20,7 +20,8 @@ does.
 Orchestration (NeMo-free, plan P3-speaker-id-arm64.md §17): activity →
 multiscale titanet embeddings (5 scales, batch-32) → base-scale clustering
 (natural k, capped, dense-remapped) → per-scale per-cluster profiles →
-MSDD per speaker pair → max-over-pairs merge → per-speaker turns.
+MSDD per speaker pair → scores averaged over each speaker's pairs → each
+speech frame goes to its top-scoring speaker → per-speaker turns.
 
 Assets (the two compiled contexts + the prebuilt segmentation context) live in
 `<model_root>/speaker-id-npu/` (or `BUZZ_SPEAKER_ID_NPU_DIR`):
@@ -68,7 +69,6 @@ BASE_SHIFT = 0.25           # base-frame duration (s)
 SEQ_T = 50                  # MSDD window (base frames)
 DECODER_BATCH = 64          # decoder windows per CPU forward pass
 SCALES = (1.5, 1.25, 1.0, 0.75, 0.5)
-BIN_THRESHOLD = 0.5
 SPEECH_THRESHOLD = 0.3
 MERGE_GAP_S = 0.3
 MIN_TURN_S = 0.2
@@ -485,6 +485,42 @@ def _turns_from(activity: np.ndarray, frame_s: float) -> list:
     return [(a, b) for a, b in merged if b - a >= MIN_TURN_S]
 
 
+# --- MSDD pair scores --------------------------------------------------------------
+
+def _add_pair_scores(speaker_probs: np.ndarray, scored: np.ndarray,
+                     batch: list, preds) -> None:
+    """Accumulate one decoder batch into per-frame speaker scores. Each batch
+    item is (pi, pj, lo, hi, seq, avg) and its prediction holds the per-frame
+    probabilities [:, 0] for pi and [:, 1] for pj. A speaker's scores are
+    summed over the pairs it belongs to: every speaker takes part in the same
+    number of pairs, so the sums compare directly across speakers."""
+    for (pi, pj, lo, hi, _, _), p in zip(batch, preds):
+        speaker_probs[lo:hi, pi] += p[:hi - lo, 0]
+        speaker_probs[lo:hi, pj] += p[:hi - lo, 1]
+        scored[lo:hi] = 1.0
+
+
+def _turns_from_speaker_scores(speaker_probs: np.ndarray, scored: np.ndarray,
+                               speech_frames: np.ndarray) -> list:
+    """Per-frame speaker scores → (start_ms, end_ms, spk_1based) turns: every
+    scored speech frame belongs to its highest-scoring speaker, the rule NeMo
+    applies in generate_speaker_timestamps (one speaker per frame; its
+    optional overlap inference is not implemented). With a single speaker
+    there are no pairs to score and every speech frame is theirs."""
+    if speaker_probs.shape[1] == 1:
+        scored = np.ones_like(scored)
+    winner = np.argmax(speaker_probs, axis=1)
+    speaker_ts = []
+    for c in range(speaker_probs.shape[1]):
+        act = ((scored > 0.5) & (speech_frames > 0.5)
+               & (winner == c)).astype(np.float32)
+        for a, b in _turns_from(act, BASE_SHIFT):
+            speaker_ts.append((int(round(a * 1000)), int(round(b * 1000)),
+                               int(c) + 1))
+    speaker_ts.sort()
+    return speaker_ts
+
+
 # --- diarization entry point ------------------------------------------------------
 
 def _diarize_impl(audio: np.ndarray, sessions: dict,
@@ -616,8 +652,9 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
                 # clusters have no decisive-majority windows at coarse scales)
                 prof[si, c_idx] = base_cent[c_idx]
 
-    # 5. MSDD decoder per speaker pair; speaker s's prob = max over pairs.
-    #    Every (pair, window) goes through the CPU decoder, a batch at a time.
+    # 5. MSDD decoder per speaker pair; speaker s's score = mean over the
+    #    pairs it belongs to (NeMo get_pred_mat). Every (pair, window) goes
+    #    through the CPU decoder, a batch at a time.
     n_base = int(np.floor((dur - BASE_WIN) / BASE_SHIFT)) + 1
     win_of_frame = {}
     for si, s in enumerate(SCALES):
@@ -628,6 +665,8 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
             arr[f] = int(np.clip(round((center - s / 2) / (s / 2)), 0, max(n_w - 1, 0)))
         win_of_frame[si] = arr
     speaker_probs = np.zeros((max(n_base, 1), k), np.float32)
+    # frames the decoder actually scored (k == 1 runs no pairs at all)
+    scored = np.zeros(max(n_base, 1), np.float32)
 
     def decoder_inputs():
         """(pi, pj, lo, hi, seq, avg) for every speaker pair and window that
@@ -655,11 +694,7 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
     def run_decoder(batch) -> None:
         preds = sessions["decoder"].predict(np.stack([b[4] for b in batch]),
                                             np.stack([b[5] for b in batch]))
-        for (pi, pj, lo, hi, _, _), p in zip(batch, preds):
-            speaker_probs[lo:hi, pi] = np.maximum(
-                speaker_probs[lo:hi, pi], p[:hi - lo, 0])
-            speaker_probs[lo:hi, pj] = np.maximum(
-                speaker_probs[lo:hi, pj], p[:hi - lo, 1])
+        _add_pair_scores(speaker_probs, scored, batch, preds)
 
     batch = []
     for item in decoder_inputs():
@@ -669,6 +704,8 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
             batch = []
     if batch:
         run_decoder(batch)
+    if k > 1:
+        speaker_probs /= k - 1
 
     if os.getenv("BUZZ_DIARIZER_NPU_DEBUG"):
         _u = base_emb / np.maximum(np.linalg.norm(base_emb, axis=1, keepdims=True), 1e-9)
@@ -697,13 +734,7 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
         speech_frames[f0:min(f1, n_base)] = 1.0
     # speaker ids are 1-based, matching the NeMo MSDD contract upstream
     # ("spk_1"-derived labels; the UI renders "Speaker 1", "Speaker 2", ...)
-    speaker_ts = []
-    for c in range(k):
-        act = ((speaker_probs[:, c] > BIN_THRESHOLD)
-               & (speech_frames > 0.5)).astype(np.float32)
-        for a, b in _turns_from(act, BASE_SHIFT):
-            speaker_ts.append((int(round(a * 1000)), int(round(b * 1000)),
-                               int(c) + 1))
+    speaker_ts = _turns_from_speaker_scores(speaker_probs, scored, speech_frames)
     speaker_ts.sort()
     logging.debug("Speaker diarization NPU: %d turns across %d speakers",
                   len(speaker_ts), k)

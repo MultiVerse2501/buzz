@@ -1,6 +1,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from buzz.cli import (
@@ -16,6 +17,7 @@ from buzz.transcriber import (
 from buzz.widgets.transcriber.speaker_identification_options_widget import (
     DIARIZERS,
 )
+from whisper_diarization.helpers import get_words_speaker_mapping
 
 
 def test_diarizer_choices_include_all_npu_backends():
@@ -184,3 +186,73 @@ def test_retired_decoder_files_stay_in_an_overridden_dir(monkeypatch, tmp_path):
     speaker_diarization_npu._remove_retired_decoder()
 
     assert (override / "msdd.bin").is_file()
+
+
+def test_msdd_speaker_score_is_the_average_over_its_pairs():
+    # One frame, three speakers. Speaker 1 wins both of its pairs mildly
+    # (0.75, 0.5); speaker 2 loses one (0.25) and wins the other strongly
+    # (0.95). NeMo averages over the pairs, which makes speaker 1 the winner;
+    # taking the maximum would make it speaker 2.
+    speaker_probs = np.zeros((1, 3), np.float32)
+    scored = np.zeros(1, np.float32)
+    seq, avg = np.zeros((50, 5, 192)), np.zeros((5, 192, 2))
+    batch = [(0, 1, 0, 1, seq, avg), (0, 2, 0, 1, seq, avg),
+             (1, 2, 0, 1, seq, avg)]
+    preds = [np.array([[0.75, 0.25]]), np.array([[0.5, 0.5]]),
+             np.array([[0.95, 0.05]])]
+
+    speaker_diarization_npu._add_pair_scores(speaker_probs, scored, batch, preds)
+    speaker_probs /= 2
+
+    np.testing.assert_allclose(scored, [1.0])
+    np.testing.assert_allclose(speaker_probs, [[0.625, 0.6, 0.275]], atol=1e-6)
+    assert speaker_diarization_npu._turns_from_speaker_scores(
+        speaker_probs, scored, np.ones(1)) == [(0, 250, 1)]
+
+
+def test_msdd_each_speech_frame_goes_to_its_top_scoring_speaker():
+    # 8 base frames of 0.25 s. Both speakers score above 0.5 everywhere, so
+    # thresholding each speaker on its own would keep both active for the
+    # whole two seconds; the top score alternates 2 / 1 / 2.
+    speaker_probs = np.array(
+        [[0.6, 0.9]] * 3 + [[0.9, 0.6]] * 2 + [[0.55, 0.9]] * 3, np.float32)
+
+    assert speaker_diarization_npu._turns_from_speaker_scores(
+        speaker_probs, np.ones(8), np.ones(8)) == [
+        (0, 750, 2), (750, 1250, 1), (1250, 2000, 2)]
+
+
+def test_msdd_turns_cover_only_scored_speech_frames():
+    # 6 frames: 0-1 are silence, 3-4 were never scored by the decoder
+    speaker_probs = np.tile(np.array([[0.9, 0.1]], np.float32), (6, 1))
+    speech_frames = np.array([0, 0, 1, 1, 1, 1], np.float32)
+    scored = np.array([1, 1, 1, 0, 0, 1], np.float32)
+
+    assert speaker_diarization_npu._turns_from_speaker_scores(
+        speaker_probs, scored, speech_frames) == [(500, 750, 1), (1250, 1500, 1)]
+
+
+def test_msdd_single_speaker_owns_every_speech_frame():
+    # With one speaker there are no pairs to score, so the scores stay empty.
+    speaker_probs = np.zeros((4, 1), np.float32)
+
+    assert speaker_diarization_npu._turns_from_speaker_scores(
+        speaker_probs, np.zeros(4), np.ones(4)) == [(0, 1000, 1)]
+
+
+def test_msdd_turns_label_the_transcript_with_every_speaker():
+    # 20 s, both speakers above 0.5 throughout, the top score changing every
+    # 4 s: upstream's word-to-speaker mapping has to show both speakers.
+    speaker_probs = np.array(
+        ([[0.6, 0.9]] * 16 + [[0.9, 0.6]] * 16) * 2 + [[0.55, 0.9]] * 16,
+        np.float32)
+    turns = speaker_diarization_npu._turns_from_speaker_scores(
+        speaker_probs, np.ones(80), np.ones(80))
+    # words sit 0.1 s past each half-second, clear of the turn boundaries
+    words = [{"text": f"w{i}", "start": i * 0.5 + 0.1, "end": i * 0.5 + 0.45}
+             for i in range(40)]
+
+    mapping = get_words_speaker_mapping(words, turns, "start")
+
+    assert [w["speaker"] for w in mapping] == (
+        [2] * 8 + [1] * 8 + [2] * 8 + [1] * 8 + [2] * 8)
