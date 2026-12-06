@@ -17,11 +17,12 @@ license to redistribute a compiled derivative, so the user's machine fetches
 NVIDIA's own archive from NGC on first use, the way upstream Buzz's NeMo path
 does.
 
-Orchestration (NeMo-free, plan P3-speaker-id-arm64.md §17): activity →
-multiscale titanet embeddings (5 scales, batch-32) → base-scale clustering
-(natural k, capped, dense-remapped) → per-scale per-cluster profiles →
-MSDD per speaker pair → scores averaged over each speaker's pairs → each
-speech frame goes to its top-scoring speaker → per-speaker turns.
+Orchestration (NeMo's inference recipe, using nemo_clustering.SpeakerClustering):
+pyannote speech activity → multiscale titanet embeddings (5 scales, batch-32) →
+multi-scale NME-SC spectral clustering → base-scale steps with nearest-centre
+scale mapping → 50-step split-window MSDD per speaker pair (per-window cluster
+references) → scores averaged over each speaker's pairs → top-scoring speaker
+per step → contiguous merged turns.
 
 Assets (the two compiled contexts + the prebuilt segmentation context) live in
 `<model_root>/speaker-id-npu/` (or `BUZZ_SPEAKER_ID_NPU_DIR`):
@@ -48,6 +49,7 @@ falls back to the CPU torch aligner unchanged.
 import functools
 import json
 import logging
+import math
 import os
 from pathlib import Path
 
@@ -64,15 +66,16 @@ POWERSET_TABLE = ((), (0,), (1,), (2,), (0, 1), (0, 2), (1, 2))
 FEAT_T = 150                # titanet mel frames (1.5 s pad-to-longest)
 TITANET_BATCH = 32
 N_MELS = 80
-BASE_WIN = 0.5              # MSDD finest scale (s)
-BASE_SHIFT = 0.25           # base-frame duration (s)
-SEQ_T = 50                  # MSDD window (base frames)
+SEQ_T = 50                  # MSDD split-infer window (base subsegment steps)
 DECODER_BATCH = 64          # decoder windows per CPU forward pass
 SCALES = (1.5, 1.25, 1.0, 0.75, 0.5)
-SPEECH_THRESHOLD = 0.3
-MERGE_GAP_S = 0.3
-MIN_TURN_S = 0.2
-CLUSTER_THRESHOLD = 0.45
+SPEECH_THRESHOLD = 0.2
+SPEECH_PAD_S = 0.2
+MIN_REGION_S = 0.2
+MIN_SUBSEGMENT_S = 0.05
+MAX_RP_THRESHOLD = 0.25
+ENHANCED_COUNT_THRES = 80
+SPARSE_SEARCH_VOLUME = 30
 MAX_SPEAKERS = 8
 ASSET_SUBDIR = "speaker-id-npu"
 # Chipsets with compiled contexts for the NPU diarizers: x2-elite (HTP v81)
@@ -423,74 +426,122 @@ def _fuse_windows(win_slots: np.ndarray, n_windows: int) -> np.ndarray:
     return (acc / np.maximum(cnt, 1.0)).astype(np.float32)
 
 
-def _cluster_embeddings(vectors: np.ndarray, threshold: float) -> np.ndarray:
-    """Prototype clustering (fixed first-embedding prototypes + 2 refinement
-    passes over true means) on cosine distance — numpy-only, deterministic."""
-    vectors = vectors / np.maximum(
-        np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
-    protos: list[np.ndarray] = []
-    labels = np.zeros(len(vectors), dtype=int)
-    for i, v in enumerate(vectors):
-        if not protos:
-            protos.append(v.astype(np.float64))
+def _speech_regions(fused: np.ndarray, dur: float,
+                    threshold: float = SPEECH_THRESHOLD,
+                    pad_s: float = SPEECH_PAD_S,
+                    min_region_s: float = MIN_REGION_S) -> list[tuple[float, float]]:
+    """Fused per-slot probabilities → padded [(start_s, end_s)] speech regions
+    clamped to [0, dur]."""
+    span = FRAME_SPAN / SR
+    speech = fused.max(axis=1) > threshold
+    regions: list[tuple[float, float]] = []
+    i, n = 0, len(speech)
+    while i < n:
+        if not speech[i]:
+            i += 1
             continue
-        P = np.stack(protos)
-        P /= np.maximum(np.linalg.norm(P, axis=1, keepdims=True), 1e-9)
-        dist = 1.0 - P @ v.astype(np.float64)
-        best = int(np.argmin(dist))
-        if dist[best] <= threshold:
-            labels[i] = best
-        else:
-            protos.append(v.astype(np.float64))
-            labels[i] = len(protos) - 1
-    k = len(protos)
-    if k == 0:
-        return labels
-    means = np.zeros((k, vectors.shape[1]), np.float64)
-    counts = np.zeros(k, np.int64)
-    for i, lab in enumerate(labels):
-        means[lab] += vectors[i]
-        counts[lab] += 1
-    means /= np.maximum(counts, 1)[:, None]
-    for _ in range(2):
-        M = means / np.maximum(np.linalg.norm(means, axis=1, keepdims=True), 1e-9)
-        labels = np.argmax(vectors.astype(np.float64) @ M.T, axis=1)
-        for c in range(k):
-            m = labels == c
-            if m.any():
-                means[c] = vectors[m].mean(axis=0)
-    return labels
+        j = i
+        while j < n and speech[j]:
+            j += 1
+        a = max(0.0, i * span - pad_s)
+        b = min(dur, j * span + pad_s)
+        if b - a >= min_region_s:
+            regions.append((a, b))
+        i = j
+    return regions
 
 
-# --- turns ---------------------------------------------------------------------
+def _subsegments(offset: float, duration: float, window: float,
+                 shift: float) -> list[tuple[float, float]]:
+    """Cut (start_s, dur_s) pieces inside a speech region, matching NeMo's
+    get_subsegments_scriptable while keeping pieces longer than MIN_SUBSEGMENT_S."""
+    if duration <= MIN_SUBSEGMENT_S:
+        return []
+    base = math.ceil((duration - window) / shift)
+    slices = 1 if base < 0 else base + 1
+    out: list[tuple[float, float]] = []
+    region_end = offset + duration
+    for i in range(slices):
+        st = offset + i * shift
+        en = min(st + window, region_end)
+        if en - st > MIN_SUBSEGMENT_S:
+            out.append((st, en - st))
+    return out
 
-def _turns_from(activity: np.ndarray, frame_s: float) -> list:
-    """Binary frame activity → [(start_s, end_s)] with gap-merge + min turn."""
-    on = activity > 0.5
-    spans, t0 = [], None
-    for i, v in enumerate(on):
-        if v and t0 is None:
-            t0 = i
-        elif not v and t0 is not None:
-            spans.append([t0 * frame_s, i * frame_s])
-            t0 = None
-    if t0 is not None:
-        spans.append([t0 * frame_s, len(on) * frame_s])
-    merged = []
-    for a, b in spans:
-        if merged and a - merged[-1][1] < MERGE_GAP_S:
-            merged[-1][1] = b
-        else:
-            merged.append([a, b])
-    return [(a, b) for a, b in merged if b - a >= MIN_TURN_S]
+
+def _align_multiscale_sequence(
+    per_scale: list[tuple[list[tuple[float, float]], np.ndarray]],
+) -> np.ndarray:
+    """Map each scale's embeddings onto the base-scale subsegment steps by
+    nearest segment midpoint (NeMo get_argmin_mat)."""
+    base_subs, base_emb = per_scale[-1]
+    t_steps = len(base_subs)
+    seq = np.empty((t_steps, len(per_scale), base_emb.shape[1]), dtype=np.float32)
+    if t_steps == 0:
+        return seq
+    centers = np.array([st + du / 2.0 for st, du in base_subs], dtype=np.float64)
+    for si, (subs, emb) in enumerate(per_scale):
+        if si == len(per_scale) - 1 and len(subs) == t_steps:
+            seq[:, si] = emb
+            continue
+        sc = np.array([st + du / 2.0 for st, du in subs], dtype=np.float64)
+        pos = np.searchsorted(sc, centers)
+        left = np.clip(pos - 1, 0, len(sc) - 1)
+        right = np.clip(pos, 0, len(sc) - 1)
+        pick_right = np.abs(sc[right] - centers) < np.abs(sc[left] - centers)
+        seq[:, si] = emb[np.where(pick_right, right, left)]
+    return seq
+
+
+def _cluster_multiscale(
+    per_scale: list[tuple[list[tuple[float, float]], np.ndarray]],
+    num_speakers: int | None = None,
+) -> tuple[np.ndarray, int]:
+    """Run NeMo's multi-scale NME-SC spectral clustering on CPU torch and return
+    (dense_0based_labels_for_base_scale, k)."""
+    import torch
+
+    from buzz.transcriber.nemo_clustering import SpeakerClustering
+
+    n_base = len(per_scale[-1][0])
+    embs = torch.from_numpy(
+        np.concatenate([emb for _, emb in per_scale]).astype(np.float32, copy=False)
+    )
+    ts = torch.from_numpy(
+        np.array(
+            [[st, st + du] for subs, _ in per_scale for st, du in subs],
+            dtype=np.float32,
+        )
+    )
+    counts = torch.LongTensor([len(subs) for subs, _ in per_scale])
+    oracle_k = (
+        min(max(int(num_speakers), 1), n_base, MAX_SPEAKERS)
+        if num_speakers is not None
+        else -1
+    )
+    raw = SpeakerClustering(cuda=False).forward_infer(
+        embeddings_in_scales=embs,
+        timestamps_in_scales=ts,
+        multiscale_segment_counts=counts,
+        multiscale_weights=torch.ones(len(per_scale)),
+        oracle_num_speakers=oracle_k,
+        max_num_speakers=MAX_SPEAKERS,
+        max_rp_threshold=MAX_RP_THRESHOLD,
+        enhanced_count_thres=ENHANCED_COUNT_THRES,
+        sparse_search_volume=SPARSE_SEARCH_VOLUME,
+    ).numpy().astype(int)
+    unique_ids = sorted(set(raw.tolist()))
+    remap = {c: i for i, c in enumerate(unique_ids)}
+    labels = np.array([remap[int(c)] for c in raw], dtype=int)
+    return labels, len(unique_ids)
 
 
 # --- MSDD pair scores --------------------------------------------------------------
 
 def _add_pair_scores(speaker_probs: np.ndarray, scored: np.ndarray,
                      batch: list, preds) -> None:
-    """Accumulate one decoder batch into per-frame speaker scores. Each batch
-    item is (pi, pj, lo, hi, seq, avg) and its prediction holds the per-frame
+    """Accumulate one decoder batch into per-step speaker scores. Each batch
+    item is (pi, pj, lo, hi, seq, avg) and its prediction holds the per-step
     probabilities [:, 0] for pi and [:, 1] for pj. A speaker's scores are
     summed over the pairs it belongs to: every speaker takes part in the same
     number of pairs, so the sums compare directly across speakers."""
@@ -500,25 +551,41 @@ def _add_pair_scores(speaker_probs: np.ndarray, scored: np.ndarray,
         scored[lo:hi] = 1.0
 
 
-def _turns_from_speaker_scores(speaker_probs: np.ndarray, scored: np.ndarray,
-                               speech_frames: np.ndarray) -> list:
-    """Per-frame speaker scores → (start_ms, end_ms, spk_1based) turns: every
-    scored speech frame belongs to its highest-scoring speaker, the rule NeMo
-    applies in generate_speaker_timestamps (one speaker per frame; its
-    optional overlap inference is not implemented). With a single speaker
-    there are no pairs to score and every speech frame is theirs."""
-    if speaker_probs.shape[1] == 1:
-        scored = np.ones_like(scored)
-    winner = np.argmax(speaker_probs, axis=1)
-    speaker_ts = []
-    for c in range(speaker_probs.shape[1]):
-        act = ((scored > 0.5) & (speech_frames > 0.5)
-               & (winner == c)).astype(np.float32)
-        for a, b in _turns_from(act, BASE_SHIFT):
-            speaker_ts.append((int(round(a * 1000)), int(round(b * 1000)),
-                               int(c) + 1))
-    speaker_ts.sort()
-    return speaker_ts
+def _turns_from_subsegments(base_subs: list[tuple[float, float]],
+                            speaker_scores: np.ndarray) -> list[tuple[int, int, int]]:
+    """Per-step speaker scores → (start_ms, end_ms, spk_1based) turns: each
+    base-scale subsegment goes to its highest-scoring speaker, overlapping
+    neighbours split at their midpoint (NeMo get_contiguous_stamps), and
+    touching same-speaker spans merge (NeMo merge_stamps). With a single
+    speaker there are no pairs to score and every step is theirs."""
+    if not base_subs:
+        return []
+    main = np.argmax(speaker_scores, axis=1)
+    lines = [[st, st + du, int(main[i])] for i, (st, du) in enumerate(base_subs)]
+    contiguous = []
+    for i in range(len(lines) - 1):
+        st, en, spk = lines[i]
+        next_st = lines[i + 1][0]
+        if en > next_st:
+            mid = (next_st + en) / 2.0
+            lines[i + 1][0] = mid
+            contiguous.append([st, mid, spk])
+        else:
+            contiguous.append([st, en, spk])
+    contiguous.append(lines[-1])
+    merged = []
+    for st, en, spk in contiguous:
+        if merged and merged[-1][1] == st and merged[-1][2] == spk:
+            merged[-1][1] = en
+        else:
+            merged.append([st, en, spk])
+    turns = [
+        (int(round(st * 1000)), int(round(en * 1000)), spk + 1)
+        for st, en, spk in merged
+        if en > st
+    ]
+    turns.sort()
+    return turns
 
 
 # --- diarization entry point ------------------------------------------------------
@@ -528,12 +595,12 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
     """Full pipeline → speaker turns as (start_ms, end_ms, spk_1based) — the
     contract the speaker-identification worker's mapping stage consumes.
 
-    num_speakers: exact count from the UI combo (clamps the detected k), or
-    None for automatic detection (k capped at MAX_SPEAKERS)."""
+    num_speakers: exact count from the UI combo (oracle_num_speakers), or
+    None for automatic detection (capped at MAX_SPEAKERS)."""
 
     audio = np.asarray(audio, dtype=np.float32)
 
-    # 1. speech + slot activity (pyannote segmentation, batch-32)
+    # 1. speech activity (pyannote segmentation, batch-32)
     chunks = _sliding_chunks(audio)
     n_win = len(chunks)
     win_slots = np.empty((n_win, OUT_FRAMES, MAX_SLOTS), np.float32)
@@ -547,35 +614,28 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
             e /= e.sum(-1, keepdims=True)
             win_slots[i + w] = _powerset_to_slots(e[None])[0]
     fused = _fuse_windows(win_slots, n_win)
-    speech = fused.max(axis=1) > SPEECH_THRESHOLD
-    regions = _turns_from(speech.astype(np.float32), FRAME_SPAN / SR)
-
-    # 2. multiscale titanet embeddings (batch-32, speech-overlapping windows)
     dur = len(audio) / SR
-    def speech_coverage(t0: float, s: float) -> float:
-        total = sum(max(0.0, min(t0 + s, re) - max(t0, rs)) for rs, re in regions)
-        return total / s
+    regions = _speech_regions(fused, dur)
+    if not regions:
+        return []
 
-    feats_list, keys, wins_by_scale = [], [], {}
-    for si, s in enumerate(SCALES):
-        shift = s / 2
-        wins = []
-        t = 0.0
-        while t + s <= dur + 1e-9:
-            # only windows mostly inside speech: boundary/gap-dominated
-            # windows chain the clustering (single-linkage effect)
-            if speech_coverage(t, s) >= 0.6:
-                wins.append(t)
-            t += shift
-        wins_by_scale[s] = wins
-        for wi, t0 in enumerate(wins):
-            wav = audio[int(t0 * SR): int((t0 + s) * SR)]
-            if len(wav) < int(s * SR):
-                wav = np.pad(wav, (0, int(s * SR) - len(wav)))
+    # 2. multiscale titanet embeddings (5 scales inside speech regions, batch-32)
+    feats_list, scale_counts, subs_by_scale = [], [], []
+    for s in SCALES:
+        subs = [
+            sub
+            for st, en in regions
+            for sub in _subsegments(st, en - st, s, s / 2.0)
+        ]
+        subs_by_scale.append(subs)
+        scale_counts.append(len(subs))
+        for st, du in subs:
+            wav = audio[int(round(st * SR)):int(round((st + du) * SR))]
+            if len(wav) < 400:
+                wav = np.pad(wav, (0, 400 - len(wav)))
             f, nv = _titanet_features(wav)
             feats_list.append((f, nv))
-            keys.append((si, wi))
-    if not feats_list:
+    if not subs_by_scale[-1] or not all(scale_counts):
         return []
     valid_list = [nv for (_, nv) in feats_list]
     feats_only = [f for (f, _) in feats_list]
@@ -589,153 +649,66 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
                            + [148] * (TITANET_BATCH - keep), dtype=np.int32)
         embeddings[i:i + keep] = sessions["titanet"].run(
             ["output_1"], {"audio_signal": np.stack(b), "length": lengths})[0][:keep]
-    ms_embs = {s: {} for s in SCALES}
-    for (si, wi), e in zip(keys, embeddings):
-        ms_embs[SCALES[si]][wi] = e
 
-    # 3. base-scale clustering → k speakers (natural, capped, dense-remapped)
-    wins_base = wins_by_scale[BASE_WIN]
-    base_emb = np.stack([ms_embs[BASE_WIN][wi] for wi in range(len(wins_base))
-                         if wi in ms_embs[BASE_WIN]])
-    base_idx = [wi for wi in range(len(wins_base)) if wi in ms_embs[BASE_WIN]]
-    if len(base_emb) == 0:
-        return []
-    labels = _cluster_embeddings(base_emb, CLUSTER_THRESHOLD)
-    clusters = sorted(set(labels.tolist()),
-                      key=lambda c: -int((labels == c).sum()))[:MAX_SPEAKERS]
-    cent = {c: base_emb[labels == c].mean(axis=0) for c in clusters}
-    for i, l in enumerate(labels):
-        if l not in clusters:
-            labels[i] = min(clusters, key=lambda c: float(
-                np.linalg.norm(base_emb[i] - cent[c])))
-    # dense remap PRESERVING the size order (dense 0 = largest cluster)
-    remap = {c: i for i, c in enumerate(clusters)}
-    labels = np.array([remap[int(l)] for l in labels], dtype=int)
-    k = len(clusters)
-    if num_speakers and 1 <= num_speakers <= k:
-        # exact count from the UI combo: keep the num_speakers largest
-        # clusters (dense ids 0..num_speakers-1), reassign the rest to the
-        # nearest kept centroid
-        keep = list(range(num_speakers))
-        cent_k = {c: base_emb[labels == c].mean(axis=0) for c in keep}
-        for i, l in enumerate(labels):
-            if l not in keep:
-                labels[i] = min(keep, key=lambda c: float(
-                    np.linalg.norm(base_emb[i] - cent_k[c])))
-        k = num_speakers
+    per_scale: list[tuple[list[tuple[float, float]], np.ndarray]] = []
+    offset = 0
+    for subs, cnt in zip(subs_by_scale, scale_counts):
+        per_scale.append((subs, embeddings[offset:offset + cnt]))
+        offset += cnt
 
-    # 4. per-scale per-cluster profiles (decisive majority ≥60%)
-    frame_labels = {}
-    for emb_i, wi in zip(labels, base_idx):
-        f0 = _window_frame_offset(wi)
-        for f in range(f0, f0 + OUT_FRAMES):
-            frame_labels[f] = emb_i
-    base_cent = {c: base_emb[labels == c].mean(axis=0) for c in range(k)
-                 if (labels == c).any()}
-    prof = np.zeros((len(SCALES), k, 192), np.float32)
-    for si, s in enumerate(SCALES):
-        wins = wins_by_scale[s]
-        for c_idx in range(k):
-            rows = []
-            for wi, e in ms_embs[s].items():
-                f0 = int(round(wins[wi] / BASE_SHIFT))
-                f1 = int(round((wins[wi] + s) / BASE_SHIFT))
-                votes = [frame_labels[f] for f in range(f0, f1) if f in frame_labels]
-                if votes:
-                    top = int(np.argmax(np.bincount(votes)))
-                    if top == c_idx and max(np.bincount(votes)) / len(votes) >= 0.6:
-                        rows.append(e)
-            if rows:
-                prof[si, c_idx] = np.mean(rows, axis=0)
-            elif c_idx in base_cent:
-                # fallback: the cluster's base-scale centroid (some small
-                # clusters have no decisive-majority windows at coarse scales)
-                prof[si, c_idx] = base_cent[c_idx]
+    # 3. multi-scale NME-SC spectral clustering → dense 0..k-1 labels on base scale
+    labels, k = _cluster_multiscale(per_scale, num_speakers=num_speakers)
+    base_subs = per_scale[-1][0]
+    t_steps = len(base_subs)
 
-    # 5. MSDD decoder per speaker pair; speaker s's score = mean over the
-    #    pairs it belongs to (NeMo get_pred_mat). Every (pair, window) goes
-    #    through the CPU decoder, a batch at a time.
-    n_base = int(np.floor((dur - BASE_WIN) / BASE_SHIFT)) + 1
-    win_of_frame = {}
-    for si, s in enumerate(SCALES):
-        n_w = len(wins_by_scale[s])
-        arr = np.zeros(max(n_base, 1), np.int64)
-        for f in range(max(n_base, 1)):
-            center = f * BASE_SHIFT + BASE_WIN / 2
-            arr[f] = int(np.clip(round((center - s / 2) / (s / 2)), 0, max(n_w - 1, 0)))
-        win_of_frame[si] = arr
-    speaker_probs = np.zeros((max(n_base, 1), k), np.float32)
-    # frames the decoder actually scored (k == 1 runs no pairs at all)
-    scored = np.zeros(max(n_base, 1), np.float32)
-
-    def decoder_inputs():
-        """(pi, pj, lo, hi, seq, avg) for every speaker pair and window that
-        holds at least one embedded frame."""
-        for pi in range(k):
-            for pj in range(pi + 1, k):
-                ms_avg = np.zeros((len(SCALES), 192, 2), np.float32)
-                ms_avg[:, :, 0] = prof[:, pi, :]
-                ms_avg[:, :, 1] = prof[:, pj, :]
-                for w0 in range(0, n_base, SEQ_T):
-                    seq = np.zeros((SEQ_T, len(SCALES), 192), np.float32)
-                    any_valid = False
-                    for f_local in range(SEQ_T):
-                        f = w0 + f_local
-                        if f >= n_base:
-                            break
-                        for si, s in enumerate(SCALES):
-                            wi = int(win_of_frame[si][f])
-                            if wi in ms_embs[s]:
-                                seq[f_local, si] = ms_embs[s][wi]
-                                any_valid = True
-                    if any_valid:
-                        yield pi, pj, w0, min(w0 + SEQ_T, n_base), seq, ms_avg
-
-    def run_decoder(batch) -> None:
-        preds = sessions["decoder"].predict(np.stack([b[4] for b in batch]),
-                                            np.stack([b[5] for b in batch]))
-        _add_pair_scores(speaker_probs, scored, batch, preds)
-
-    batch = []
-    for item in decoder_inputs():
-        batch.append(item)
-        if len(batch) == DECODER_BATCH:
-            run_decoder(batch)
-            batch = []
-    if batch:
-        run_decoder(batch)
+    # 4. base-scale sequence aligned across scales; 50-step split-window decoder
+    #    with per-window speaker references (NeMo split_infer + get_range_average)
+    speaker_scores = np.zeros((t_steps, k), np.float32)
+    scored = np.zeros(t_steps, np.float32)
     if k > 1:
-        speaker_probs /= k - 1
+        seq = _align_multiscale_sequence(per_scale)
+
+        def decoder_inputs():
+            for pi in range(k):
+                for pj in range(pi + 1, k):
+                    for w0 in range(0, t_steps, SEQ_T):
+                        hi = min(w0 + SEQ_T, t_steps)
+                        win_seq = np.zeros((SEQ_T, len(SCALES), 192), np.float32)
+                        win_seq[:hi - w0] = seq[w0:hi]
+                        win_lab = labels[w0:hi]
+                        avg = np.zeros((len(SCALES), 192, 2), np.float32)
+                        for col, spk in ((0, pi), (1, pj)):
+                            mask = win_lab == spk
+                            if mask.any():
+                                avg[:, :, col] = seq[w0:hi][mask].mean(axis=0)
+                        yield pi, pj, w0, hi, win_seq, avg
+
+        def run_decoder(batch) -> None:
+            preds = sessions["decoder"].predict(
+                np.stack([b[4] for b in batch]),
+                np.stack([b[5] for b in batch]),
+            )
+            _add_pair_scores(speaker_scores, scored, batch, preds)
+
+        batch = []
+        for item in decoder_inputs():
+            batch.append(item)
+            if len(batch) == DECODER_BATCH:
+                run_decoder(batch)
+                batch = []
+        if batch:
+            run_decoder(batch)
+        speaker_scores /= k - 1
 
     if os.getenv("BUZZ_DIARIZER_NPU_DEBUG"):
-        _u = base_emb / np.maximum(np.linalg.norm(base_emb, axis=1, keepdims=True), 1e-9)
-        _iu = np.triu_indices(len(_u), 1)
-        logging.debug("SDN debug: base_emb n=%d norm_mean=%.3f pairwise_cos_mean=%.3f",
-                      len(base_emb), float(np.mean(np.linalg.norm(base_emb, axis=1))),
-                      float((_u @ _u.T)[_iu].mean()) if len(_u) > 1 else -1)
-        for _th in (0.45, 0.3, 0.2):
-            _labs = _cluster_embeddings(base_emb.copy(), _th)
-            logging.debug("SDN debug: sweep th=%.2f -> k=%d sizes=%s", _th,
-                          len(set(_labs.tolist())),
-                          sorted([int((_labs == c).sum()) for c in set(_labs)], reverse=True)[:6])
-    if os.getenv("BUZZ_DIARIZER_NPU_DEBUG"):
-        logging.debug("SDN debug: regions=%d k=%d prof_norms=%s probs_mean=%.3f "
-                      "probs_p90=%.3f probs_max=%.3f",
-                      len(regions), k,
-                      [round(float(np.linalg.norm(prof[0, c])), 1) for c in range(k)],
-                      float(speaker_probs.mean()),
-                      float(np.percentile(speaker_probs, 90)),
-                      float(speaker_probs.max()))
-    # 6. turns per speaker, masked to detected speech (base grid = 0.25 s)
-    speech_frames = np.zeros(max(n_base, 1), np.float32)
-    for r0, r1 in regions:
-        f0 = int(np.floor(r0 / BASE_SHIFT))
-        f1 = int(np.ceil(r1 / BASE_SHIFT))
-        speech_frames[f0:min(f1, n_base)] = 1.0
-    # speaker ids are 1-based, matching the NeMo MSDD contract upstream
-    # ("spk_1"-derived labels; the UI renders "Speaker 1", "Speaker 2", ...)
-    speaker_ts = _turns_from_speaker_scores(speaker_probs, scored, speech_frames)
-    speaker_ts.sort()
+        logging.debug(
+            "SDN debug: regions=%d steps=%d k=%d scores_mean=%.3f scores_max=%.3f",
+            len(regions), t_steps, k,
+            float(speaker_scores.mean()), float(speaker_scores.max()),
+        )
+
+    # 5. top-scoring speaker per step → contiguous merged turns (1-based ids)
+    speaker_ts = _turns_from_subsegments(base_subs, speaker_scores)
     logging.debug("Speaker diarization NPU: %d turns across %d speakers",
                   len(speaker_ts), k)
     return speaker_ts

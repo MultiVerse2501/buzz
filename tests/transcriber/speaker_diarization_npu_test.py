@@ -188,8 +188,108 @@ def test_retired_decoder_files_stay_in_an_overridden_dir(monkeypatch, tmp_path):
     assert (override / "msdd.bin").is_file()
 
 
+def test_msdd_speech_regions_pad_and_clamp():
+    # Two bursts get padded by pad_s and clamped to [0, dur]; a tiny blip
+    # whose padded span stays below min_region_s is dropped.
+    fused = np.zeros((300, 3), np.float32)
+    fused[2:20, 0] = 0.25
+    fused[100:115, 1] = 0.30
+    fused[200:202, 0] = 0.25
+    dur = 300 * (speaker_diarization_npu.FRAME_SPAN / speaker_diarization_npu.SR)
+
+    regions = speaker_diarization_npu._speech_regions(
+        fused, dur, threshold=0.2, pad_s=0.2, min_region_s=0.45,
+    )
+
+    assert len(regions) == 2
+    assert regions[0][0] == 0.0
+    assert regions[0][1] > regions[0][0]
+    assert regions[1][1] <= dur
+    assert regions[0][1] < regions[1][0]
+
+
+def test_msdd_subsegments_keep_tails_above_min_duration():
+    # 1.15 s region at 0.5 s window / 0.25 s hop:
+    # slices at 0.0 (0.5), 0.25 (0.5), 0.5 (0.5), 0.75 (0.40 > 0.05)
+    subs = speaker_diarization_npu._subsegments(1.0, 1.15, 0.5, 0.25)
+    assert len(subs) == 4
+    assert pytest.approx(subs[0]) == (1.0, 0.5)
+    assert pytest.approx(subs[-1]) == (1.75, 0.40)
+
+    # 0.78 s region: final slice starting at 0.75 would have dur 0.03 <= 0.05, dropped
+    subs_drop = speaker_diarization_npu._subsegments(0.0, 0.78, 0.5, 0.25)
+    assert len(subs_drop) == 3
+
+    # Region shorter than window yields one piece if > 0.05 s
+    short = speaker_diarization_npu._subsegments(2.0, 0.3, 0.5, 0.25)
+    assert len(short) == 1
+    assert pytest.approx(short[0]) == (2.0, 0.3)
+    assert speaker_diarization_npu._subsegments(2.0, 0.04, 0.5, 0.25) == []
+
+
+def test_msdd_align_multiscale_sequence_picks_nearest_center():
+    coarse_subs = [(0.0, 1.5), (0.75, 1.5)]  # centers 0.75, 1.50
+    base_subs = [(0.0, 0.5), (0.25, 0.5), (1.0, 0.5), (1.25, 0.5)]  # centers 0.25, 0.5, 1.25, 1.5
+    coarse_emb = np.array([[1.0, 0.0], [0.0, 1.0]], np.float32)
+    base_emb = np.eye(4, 2, dtype=np.float32)
+
+    seq = speaker_diarization_npu._align_multiscale_sequence(
+        [(coarse_subs, coarse_emb), (base_subs, base_emb)]
+    )
+
+    assert seq.shape == (4, 2, 2)
+    np.testing.assert_allclose(seq[:, 0], [[1, 0], [1, 0], [0, 1], [0, 1]])
+    np.testing.assert_allclose(seq[:, 1], base_emb)
+
+
+def test_msdd_cluster_multiscale_separates_speakers_and_handles_short_clips():
+    rng = np.random.default_rng(0)
+    proto_a = np.zeros(192, np.float32)
+    proto_b = np.zeros(192, np.float32)
+    proto_a[0] = 10.0
+    proto_b[1] = 10.0
+    base_subs = (
+        [(i * 0.25, 0.5) for i in range(45)]
+        + [(20.0 + i * 0.25, 0.5) for i in range(45)]
+    )
+    coarse_subs = (
+        [(i * 0.75, 1.5) for i in range(15)]
+        + [(20.0 + i * 0.75, 1.5) for i in range(15)]
+    )
+    base_emb = np.stack(
+        [proto_a + rng.normal(0, 0.05, 192).astype(np.float32) for _ in range(45)]
+        + [proto_b + rng.normal(0, 0.05, 192).astype(np.float32) for _ in range(45)]
+    )
+    coarse_emb = np.stack(
+        [proto_a] * 15 + [proto_b] * 15
+    ).astype(np.float32)
+
+    labels_auto, k_auto = speaker_diarization_npu._cluster_multiscale(
+        [(coarse_subs, coarse_emb), (base_subs, base_emb)]
+    )
+    assert k_auto == 2
+    assert len(set(labels_auto[:45])) == 1
+    assert len(set(labels_auto[45:])) == 1
+    assert labels_auto[0] != labels_auto[45]
+
+    labels_exact, k_exact = speaker_diarization_npu._cluster_multiscale(
+        [(coarse_subs, coarse_emb), (base_subs, base_emb)], num_speakers=2,
+    )
+    assert k_exact == 2
+    assert set(labels_exact[:45]) != set(labels_exact[45:])
+
+    # Single subsegment: clamps oracle_num_speakers without crashing
+    one_sub = [(0.0, 0.3)]
+    one_emb = proto_a[None, :]
+    labels_one, k_one = speaker_diarization_npu._cluster_multiscale(
+        [(one_sub, one_emb)], num_speakers=4,
+    )
+    assert k_one == 1
+    assert labels_one.tolist() == [0]
+
+
 def test_msdd_speaker_score_is_the_average_over_its_pairs():
-    # One frame, three speakers. Speaker 1 wins both of its pairs mildly
+    # One subsegment, three speakers. Speaker 1 wins both of its pairs mildly
     # (0.75, 0.5); speaker 2 loses one (0.25) and wins the other strongly
     # (0.95). NeMo averages over the pairs, which makes speaker 1 the winner;
     # taking the maximum would make it speaker 2.
@@ -206,53 +306,114 @@ def test_msdd_speaker_score_is_the_average_over_its_pairs():
 
     np.testing.assert_allclose(scored, [1.0])
     np.testing.assert_allclose(speaker_probs, [[0.625, 0.6, 0.275]], atol=1e-6)
-    assert speaker_diarization_npu._turns_from_speaker_scores(
-        speaker_probs, scored, np.ones(1)) == [(0, 250, 1)]
+    assert speaker_diarization_npu._turns_from_subsegments(
+        [(0.0, 0.5)], speaker_probs) == [(0, 500, 1)]
 
 
-def test_msdd_each_speech_frame_goes_to_its_top_scoring_speaker():
-    # 8 base frames of 0.25 s. Both speakers score above 0.5 everywhere, so
-    # thresholding each speaker on its own would keep both active for the
-    # whole two seconds; the top score alternates 2 / 1 / 2.
-    speaker_probs = np.array(
-        [[0.6, 0.9]] * 3 + [[0.9, 0.6]] * 2 + [[0.55, 0.9]] * 3, np.float32)
+def test_msdd_turns_split_midpoints_and_merge_same_speaker():
+    # Four overlapping 0.5 s steps (hop 0.25 s) inside one speech region plus a
+    # separate later step after a gap. Both speakers score above 0.5 throughout;
+    # winner alternates 2 / 2 / 1 / 2 | 1.
+    # Step 0 [0.00, 0.50] spk 2 + Step 1 [0.25, 0.75] spk 2 -> [0.00, 0.375] + [0.375, 0.625] -> merged [0.00, 0.625]
+    # Step 2 [0.50, 1.00] spk 1 -> midpoint with step 1 at 0.625, midpoint with step 3 [0.75, 1.25] at 0.875
+    base_subs = [(0.0, 0.5), (0.25, 0.5), (0.5, 0.5), (0.75, 0.5), (2.0, 0.5)]
+    speaker_probs = np.array([
+        [0.6, 0.9],
+        [0.6, 0.9],
+        [0.9, 0.6],
+        [0.55, 0.9],
+        [0.9, 0.6],
+    ], np.float32)
 
-    assert speaker_diarization_npu._turns_from_speaker_scores(
-        speaker_probs, np.ones(8), np.ones(8)) == [
-        (0, 750, 2), (750, 1250, 1), (1250, 2000, 2)]
-
-
-def test_msdd_turns_cover_only_scored_speech_frames():
-    # 6 frames: 0-1 are silence, 3-4 were never scored by the decoder
-    speaker_probs = np.tile(np.array([[0.9, 0.1]], np.float32), (6, 1))
-    speech_frames = np.array([0, 0, 1, 1, 1, 1], np.float32)
-    scored = np.array([1, 1, 1, 0, 0, 1], np.float32)
-
-    assert speaker_diarization_npu._turns_from_speaker_scores(
-        speaker_probs, scored, speech_frames) == [(500, 750, 1), (1250, 1500, 1)]
+    assert speaker_diarization_npu._turns_from_subsegments(
+        base_subs, speaker_probs) == [
+        (0, 625, 2), (625, 875, 1), (875, 1250, 2), (2000, 2500, 1)]
 
 
-def test_msdd_single_speaker_owns_every_speech_frame():
-    # With one speaker there are no pairs to score, so the scores stay empty.
-    speaker_probs = np.zeros((4, 1), np.float32)
+def test_msdd_single_speaker_owns_every_subsegment():
+    base_subs = [(0.0, 0.5), (0.25, 0.5), (0.5, 0.5)]
+    speaker_probs = np.zeros((3, 1), np.float32)
 
-    assert speaker_diarization_npu._turns_from_speaker_scores(
-        speaker_probs, np.zeros(4), np.ones(4)) == [(0, 1000, 1)]
+    assert speaker_diarization_npu._turns_from_subsegments(
+        base_subs, speaker_probs) == [(0, 1000, 1)]
 
 
 def test_msdd_turns_label_the_transcript_with_every_speaker():
-    # 20 s, both speakers above 0.5 throughout, the top score changing every
-    # 4 s: upstream's word-to-speaker mapping has to show both speakers.
+    # 20 s of overlapping 0.5 s steps, both speakers above 0.5 throughout, top
+    # score changing every 4 s: upstream's word-to-speaker mapping shows both.
+    base_subs = [(i * 0.25, 0.5) for i in range(79)]
     speaker_probs = np.array(
-        ([[0.6, 0.9]] * 16 + [[0.9, 0.6]] * 16) * 2 + [[0.55, 0.9]] * 16,
+        ([[0.6, 0.9]] * 16 + [[0.9, 0.6]] * 16) * 2 + [[0.55, 0.9]] * 15,
         np.float32)
-    turns = speaker_diarization_npu._turns_from_speaker_scores(
-        speaker_probs, np.ones(80), np.ones(80))
-    # words sit 0.1 s past each half-second, clear of the turn boundaries
-    words = [{"text": f"w{i}", "start": i * 0.5 + 0.1, "end": i * 0.5 + 0.45}
+    turns = speaker_diarization_npu._turns_from_subsegments(base_subs, speaker_probs)
+    # words sit 0.2 s past each half-second, clear of the 0.125 s midpoint shifts
+    words = [{"text": f"w{i}", "start": i * 0.5 + 0.2, "end": i * 0.5 + 0.45}
              for i in range(40)]
 
     mapping = get_words_speaker_mapping(words, turns, "start")
 
     assert [w["speaker"] for w in mapping] == (
         [2] * 8 + [1] * 8 + [2] * 8 + [1] * 8 + [2] * 8)
+
+
+def test_msdd_split_infer_uses_per_window_cluster_references(monkeypatch):
+    # 70 base steps (> SEQ_T=50): window 0 (steps 0..49) has only speaker 0,
+    # window 1 (steps 50..69) has only speaker 1. Per-window references must
+    # zero out the absent speaker in each window (NeMo get_range_average).
+    n_steps = 70
+    proto_0 = np.full((5, 192), 1.0, np.float32)
+    proto_1 = np.full((5, 192), -2.0, np.float32)
+    base_subs = [(i * 0.25, 0.5) for i in range(n_steps)]
+    seq = np.empty((n_steps, 5, 192), np.float32)
+    seq[:50] = proto_0
+    seq[50:] = proto_1
+    labels = np.array([0] * 50 + [1] * 20, dtype=int)
+
+    monkeypatch.setattr(speaker_diarization_npu, "_speech_regions",
+                        lambda *a, **kw: [(0.0, 18.0)])
+    monkeypatch.setattr(speaker_diarization_npu, "_subsegments",
+                        lambda *a, **kw: base_subs)
+    monkeypatch.setattr(speaker_diarization_npu, "_cluster_multiscale",
+                        lambda *a, **kw: (labels, 2))
+    monkeypatch.setattr(speaker_diarization_npu, "_align_multiscale_sequence",
+                        lambda *a, **kw: seq)
+
+    seen_avgs = []
+
+    class FakeSeg:
+        def run(self, _outs, feeds):
+            n = feeds["waveforms"].shape[0]
+            return [np.zeros((n, speaker_diarization_npu.OUT_FRAMES, 7), np.float32)]
+
+    class FakeTitanet:
+        def run(self, _outs, feeds):
+            n = feeds["audio_signal"].shape[0]
+            return [np.zeros((n, 192), np.float32)]
+
+    class FakeDecoder:
+        def predict(self, win_seqs, avgs):
+            seen_avgs.append(avgs.copy())
+            out = np.empty((len(win_seqs), speaker_diarization_npu.SEQ_T, 2), np.float32)
+            for i, a in enumerate(avgs):
+                # speaker 0 active when column 0 is non-zero; speaker 1 when col 1 is non-zero
+                s0 = 0.9 if np.any(a[:, :, 0] != 0) else 0.1
+                s1 = 0.9 if np.any(a[:, :, 1] != 0) else 0.1
+                out[i, :, 0] = s0
+                out[i, :, 1] = s1
+            return out
+
+    audio = np.zeros(int(18.0 * speaker_diarization_npu.SR), np.float32)
+    turns = speaker_diarization_npu._diarize_impl(
+        audio,
+        {"segmentation": FakeSeg(), "titanet": FakeTitanet(), "decoder": FakeDecoder()},
+    )
+
+    assert len(seen_avgs) == 1
+    assert seen_avgs[0].shape == (2, 5, 192, 2)
+    # Window 0: speaker 0 present, speaker 1 absent (zeros)
+    np.testing.assert_allclose(seen_avgs[0][0, :, :, 0], proto_0)
+    np.testing.assert_allclose(seen_avgs[0][0, :, :, 1], 0.0)
+    # Window 1: speaker 0 absent (zeros), speaker 1 present
+    np.testing.assert_allclose(seen_avgs[0][1, :, :, 0], 0.0)
+    np.testing.assert_allclose(seen_avgs[0][1, :, :, 1], proto_1)
+    assert [spk for _, _, spk in turns] == [1, 2]
