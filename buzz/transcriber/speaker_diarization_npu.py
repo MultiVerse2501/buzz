@@ -17,12 +17,13 @@ license to redistribute a compiled derivative, so the user's machine fetches
 NVIDIA's own archive from NGC on first use, the way upstream Buzz's NeMo path
 does.
 
-Orchestration (NeMo's inference recipe, using nemo_clustering.SpeakerClustering):
-pyannote speech activity → multiscale titanet embeddings (5 scales, batch-32) →
-multi-scale NME-SC spectral clustering → base-scale steps with nearest-centre
-scale mapping → 50-step split-window MSDD per speaker pair (per-window cluster
-references) → scores averaged over each speaker's pairs → top-scoring speaker
-per step → contiguous merged turns.
+Orchestration (NeMo's inference recipe, using nemo_clustering.LongFormSpeakerClustering):
+Silero VAD (NPU/CPU, with pyannote segmentation fallback) → multiscale titanet
+embeddings with NeMo FilterbankFeatures (5 scales, batch-32) → multi-scale
+NME-SC spectral clustering (chunked past 10,000 base pieces) → base-scale steps
+with nearest-centre scale mapping → 50-step split-window MSDD per speaker pair
+(per-window cluster references) → scores averaged over each speaker's pairs →
+top-scoring speaker per step → contiguous merged turns.
 
 Assets (the two compiled contexts + the prebuilt segmentation context) live in
 `<model_root>/speaker-id-npu/` (or `BUZZ_SPEAKER_ID_NPU_DIR`):
@@ -66,10 +67,18 @@ POWERSET_TABLE = ((), (0,), (1,), (2,), (0, 1), (0, 2), (1, 2))
 FEAT_T = 150                # titanet mel frames (1.5 s pad-to-longest)
 TITANET_BATCH = 32
 N_MELS = 80
+N_FFT = 512
+WIN_LENGTH = 400
+HOP_LENGTH = 160
+PREEMPH = 0.97
+LOG_ZERO_GUARD = 2.0 ** -24
 SEQ_T = 50                  # MSDD split-infer window (base subsegment steps)
 DECODER_BATCH = 64          # decoder windows per CPU forward pass
 SCALES = (1.5, 1.25, 1.0, 0.75, 0.5)
-SPEECH_THRESHOLD = 0.2
+SILERO_ENTER = 0.5
+SILERO_EXIT = 0.35
+SILERO_MIN_OFF_S = 0.2
+SPEECH_THRESHOLD = 0.4      # pyannote fallback threshold when Silero VAD is unavailable
 SPEECH_PAD_S = 0.2
 MIN_REGION_S = 0.2
 MIN_SUBSEGMENT_S = 0.05
@@ -77,6 +86,8 @@ MAX_RP_THRESHOLD = 0.25
 ENHANCED_COUNT_THRES = 80
 SPARSE_SEARCH_VOLUME = 30
 MAX_SPEAKERS = 8
+EMBEDDINGS_PER_CHUNK = 10000
+CHUNK_CLUSTER_COUNT = 50
 ASSET_SUBDIR = "speaker-id-npu"
 # Chipsets with compiled contexts for the NPU diarizers: x2-elite (HTP v81)
 # and x-elite (HTP v73).
@@ -255,6 +266,26 @@ def _remove_retired_decoder() -> None:
             pass
 
 
+def _load_silero_vad():
+    """Load Silero VAD (NPU card leg first, CPU leg fallback); None if unavailable."""
+    try:
+        from buzz.transcriber.whisper_npu import WhisperNpu
+
+        return WhisperNpu._load_vad()
+    except Exception:
+        logging.warning("Silero VAD unavailable for MSDD; falling back to pyannote segmentation",
+                        exc_info=True)
+        return None
+
+
+def _reset_silero_vad(vad) -> None:
+    """Zero stateful recurrent buffers before scanning a new recording."""
+    if hasattr(vad, "_state"):
+        vad._state.fill(0.0)
+    if hasattr(vad, "_context"):
+        vad._context.fill(0.0)
+
+
 def _sessions() -> dict:
     """Open the two QNN sessions lazily (cached for the process)."""
     global _SESSIONS, _ASSETS_CHECKED
@@ -284,6 +315,7 @@ def _sessions() -> dict:
     _SESSIONS = {
         "segmentation": sess(_segmentation_wrapper(d)),
         "titanet": sess(d / "titanet.onnx"),
+        "vad": _load_silero_vad(),
     }
     _ASSETS_CHECKED = True
     return _SESSIONS
@@ -327,67 +359,87 @@ def _segmentation_wrapper(d: Path) -> Path:
 
 # --- frontends --------------------------------------------------------------------
 
-def hz2mel(f):
-    return 1127.0 * np.log(1.0 + np.asarray(f) / 700.0)
+def _hz_to_mel_slaney(f: np.ndarray | float) -> np.ndarray:
+    f_sp = 200.0 / 3.0
+    f_arr = np.asarray(f, dtype=np.float64)
+    mels = f_arr / f_sp
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_part = 1000.0 / f_sp + np.log(np.maximum(f_arr, 1e-30) / 1000.0) / (math.log(6.4) / 27.0)
+    return np.where(f_arr >= 1000.0, log_part, mels)
+
+
+def _mel_to_hz_slaney(m: np.ndarray | float) -> np.ndarray:
+    f_sp = 200.0 / 3.0
+    m_arr = np.asarray(m, dtype=np.float64)
+    hz = f_sp * m_arr
+    min_log_mel = 1000.0 / f_sp
+    return np.where(
+        m_arr >= min_log_mel,
+        1000.0 * np.exp((math.log(6.4) / 27.0) * (m_arr - min_log_mel)),
+        hz,
+    )
 
 
 @functools.lru_cache(maxsize=8)
-def _mel_banks_kaldi(n_mels: int, n_fft: int, sr: int,
-                     low_f: float, high_f: float) -> np.ndarray:
-    """Kaldi MelBanks (vtln off) — verbatim port of the harness bank
-    (diarization_common._mel_banks_kaldi) the titanet features were validated
-    with."""
-    if high_f <= 0.0:
-        high_f = sr / 2.0 - low_f if low_f > 0 else sr / 2.0
-    mel_low, mel_high = hz2mel(np.array([low_f, high_f]))
-    mels = np.linspace(mel_low, mel_high, n_mels + 2)
-    freqs = 700.0 * (np.exp(mels / 1127.0) - 1.0)
-    bins = np.floor((n_fft + 1) * freqs / sr).astype(int)
-    fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float64)
-    for b in range(n_mels):
-        l, c, r = bins[b], bins[b + 1], bins[b + 2]
-        up = (freqs[b + 1] - freqs[b]) / max(c - l, 1)
-        dn = (freqs[b + 1] - freqs[b]) / max(r - c, 1)
-        if c > l:
-            fb[b, l:c] = up * (np.arange(l, c) - l)
-        if r > c:
-            fb[b, c:r] = dn * (r - np.arange(c, r))
-        fb[b, c] = 1.0
-    return fb
+def _mel_banks_slaney(sr: int, n_fft: int, n_mels: int) -> np.ndarray:
+    """Slaney-normed mel filterbank matching librosa / NeMo FilterbankFeatures."""
+    fftfreqs = np.fft.rfftfreq(n=n_fft, d=1.0 / sr)
+    mel_f = _mel_to_hz_slaney(
+        np.linspace(float(_hz_to_mel_slaney(0.0)), float(_hz_to_mel_slaney(sr / 2.0)), n_mels + 2)
+    )
+    fdiff = np.diff(mel_f)
+    ramps = np.subtract.outer(mel_f, fftfreqs)
+    w = np.zeros((n_mels, len(fftfreqs)), dtype=np.float64)
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        w[i] = np.maximum(0.0, np.minimum(lower, upper))
+    w *= (2.0 / (mel_f[2 : n_mels + 2] - mel_f[:n_mels]))[:, None]
+    return w
 
 
-def _kaldi_fbank(wave1d: np.ndarray, n_mels: int = N_MELS) -> np.ndarray:
-    """Kaldi-style 80-mel log-fbank (25/10 ms, povey, snip_edges, low_freq 20)
-    in numpy — verbatim port of the harness dc.kaldi_fbank the titanet features
-    were validated with (the torchaudio.compliance.kaldi.fbank call the weights
-    were exported for)."""
+def _nemo_fbank(wave1d: np.ndarray, n_mels: int = N_MELS) -> tuple[np.ndarray, int]:
+    """NeMo FilterbankFeatures (eval mode) in numpy: preemphasis, centered
+    periodic=False Hann STFT (512/400/160), power, Slaney mel, log(x + 2^-24),
+    per-feature mean/ddof=1 std over valid frames, zero-padded to a multiple of 16."""
     x = np.asarray(wave1d, dtype=np.float64)
-    flen, fshift, nfft = 400, 160, 512
-    n = 1 + max(0, (len(x) - flen) // fshift)
+    seq_len = (len(x) + 2 * (N_FFT // 2) - N_FFT) // HOP_LENGTH
+    if len(x) == 0 or seq_len <= 0:
+        return np.zeros((n_mels, FEAT_T), dtype=np.float32), 0
+    pre = np.empty_like(x)
+    pre[0] = x[0]
+    pre[1:] = x[1:] - PREEMPH * x[:-1]
+    xp = np.pad(pre, N_FFT // 2)
+    n_frames = 1 + (len(xp) - N_FFT) // HOP_LENGTH
     frames = np.lib.stride_tricks.as_strided(
-        x, shape=(n, flen), strides=(x.strides[0] * fshift, x.strides[0])).copy()
-    frames -= frames.mean(axis=1, keepdims=True)
-    pre = np.empty_like(frames)
-    pre[:, 0] = frames[:, 0] * (1.0 - 0.97)
-    pre[:, 1:] = frames[:, 1:] - 0.97 * frames[:, :-1]
-    i = np.arange(flen, dtype=np.float64)
-    win = (0.54 - 0.46 * np.cos(2 * np.pi * i / (flen - 1))) ** 0.85
-    frames = pre * win[None, :]
-    spec = np.abs(np.fft.rfft(frames, n=nfft, axis=1)) ** 2 / nfft
-    fb = _mel_banks_kaldi(n_mels, nfft, SR, 20.0, 0.0)
-    # einsum avoids waking OpenBLAS worker threads for this tiny (<=148 x 257) x (257 x 80) product
-    return np.log(np.maximum(np.einsum("ij,kj->ik", spec, fb), 1e-10)).astype(np.float32)
+        xp, shape=(n_frames, N_FFT), strides=(xp.strides[0] * HOP_LENGTH, xp.strides[0])
+    ).copy()
+    hann = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(WIN_LENGTH, dtype=np.float64) / (WIN_LENGTH - 1))
+    left = (N_FFT - WIN_LENGTH) // 2
+    window = np.zeros(N_FFT, dtype=np.float64)
+    window[left : left + WIN_LENGTH] = hann
+    power = np.abs(np.fft.rfft(frames * window[None, :], n=N_FFT, axis=1)) ** 2
+    mel = _mel_banks_slaney(SR, N_FFT, n_mels)
+    # einsum avoids waking OpenBLAS worker threads for this tiny matrix product
+    feats = np.log(np.einsum("ij,kj->ik", power, mel).T + LOG_ZERO_GUARD)
+    valid = feats[:, :seq_len]
+    mean = valid.mean(axis=1, keepdims=True)
+    std = valid.std(axis=1, ddof=1 if seq_len > 1 else 0, keepdims=True)
+    feats = (feats - mean) / (std + 1e-5)
+    feats[:, seq_len:] = 0.0
+    pad = (-feats.shape[1]) % 16
+    if pad:
+        feats = np.pad(feats, ((0, 0), (0, pad)))
+    return feats.astype(np.float32), seq_len
 
 
 def _titanet_features(wav1d: np.ndarray) -> tuple[np.ndarray, int]:
-    """(80,150) features + valid-frame count (nemo_norm + pad-to-longest)."""
-    fb = _kaldi_fbank(wav1d)
-    n_valid = fb.shape[0]
-    fb = (fb - fb.mean(axis=0, keepdims=True)) / (fb.std(axis=0, keepdims=True) + 1e-5)
-    if fb.shape[0] < FEAT_T:
-        fb = np.concatenate([fb, np.repeat(fb[-1:], FEAT_T - fb.shape[0], axis=0)], axis=0)
-    fb = fb[:FEAT_T]                      # defensive crop (windows ≤ 1.5 s)
-    return fb.T.astype(np.float32), min(n_valid, FEAT_T)
+    """(80,150) NeMo FilterbankFeatures + valid-frame count."""
+    feats, seq_len = _nemo_fbank(wav1d)
+    feats = feats[:, :FEAT_T]
+    if feats.shape[1] < FEAT_T:
+        feats = np.pad(feats, ((0, 0), (0, FEAT_T - feats.shape[1])))
+    return feats, min(seq_len, FEAT_T)
 
 
 # --- windows / powerset / fusion ---------------------------------------------------
@@ -424,6 +476,45 @@ def _fuse_windows(win_slots: np.ndarray, n_windows: int) -> np.ndarray:
         acc[i0:i0 + OUT_FRAMES] += p
         cnt[i0:i0 + OUT_FRAMES] += 1.0
     return (acc / np.maximum(cnt, 1.0)).astype(np.float32)
+
+
+def _silero_speech_regions(
+    probs,
+    dur: float,
+    enter: float = SILERO_ENTER,
+    exit_thr: float = SILERO_EXIT,
+    pad_s: float = SPEECH_PAD_S,
+    min_off_s: float = SILERO_MIN_OFF_S,
+    min_region_s: float = MIN_REGION_S,
+) -> list[tuple[float, float]]:
+    """Per-32 ms Silero speech probabilities → padded [(start_s, end_s)]
+    speech regions clamped to [0, dur]."""
+    dt = 512.0 / SR
+    spans: list[tuple[float, float]] = []
+    start: float | None = None
+    for i, p in enumerate(probs):
+        t = i * dt
+        if start is None:
+            if p >= enter:
+                start = t
+        elif p < exit_thr:
+            spans.append((start, t))
+            start = None
+    if start is not None:
+        spans.append((start, min(dur, len(probs) * dt)))
+    merged: list[tuple[float, float]] = []
+    for a, b in spans:
+        if merged and a - merged[-1][1] < min_off_s:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    regions: list[tuple[float, float]] = []
+    for a, b in merged:
+        a2 = max(0.0, a - pad_s)
+        b2 = min(dur, b + pad_s)
+        if b2 - a2 >= min_region_s:
+            regions.append((a2, b2))
+    return regions
 
 
 def _speech_regions(fused: np.ndarray, dur: float,
@@ -497,11 +588,12 @@ def _cluster_multiscale(
     per_scale: list[tuple[list[tuple[float, float]], np.ndarray]],
     num_speakers: int | None = None,
 ) -> tuple[np.ndarray, int]:
-    """Run NeMo's multi-scale NME-SC spectral clustering on CPU torch and return
+    """Run NeMo's multi-scale NME-SC spectral clustering (long-form chunked
+    past EMBEDDINGS_PER_CHUNK base segments) on CPU torch and return
     (dense_0based_labels_for_base_scale, k)."""
     import torch
 
-    from buzz.transcriber.nemo_clustering import SpeakerClustering
+    from buzz.transcriber.nemo_clustering import LongFormSpeakerClustering
 
     n_base = len(per_scale[-1][0])
     embs = torch.from_numpy(
@@ -519,7 +611,7 @@ def _cluster_multiscale(
         if num_speakers is not None
         else -1
     )
-    raw = SpeakerClustering(cuda=False).forward_infer(
+    raw = LongFormSpeakerClustering(cuda=False).forward_infer(
         embeddings_in_scales=embs,
         timestamps_in_scales=ts,
         multiscale_segment_counts=counts,
@@ -529,6 +621,8 @@ def _cluster_multiscale(
         max_rp_threshold=MAX_RP_THRESHOLD,
         enhanced_count_thres=ENHANCED_COUNT_THRES,
         sparse_search_volume=SPARSE_SEARCH_VOLUME,
+        chunk_cluster_count=CHUNK_CLUSTER_COUNT,
+        embeddings_per_chunk=EMBEDDINGS_PER_CHUNK,
     ).numpy().astype(int)
     unique_ids = sorted(set(raw.tolist()))
     remap = {c: i for i, c in enumerate(unique_ids)}
@@ -600,22 +694,27 @@ def _diarize_impl(audio: np.ndarray, sessions: dict,
 
     audio = np.asarray(audio, dtype=np.float32)
 
-    # 1. speech activity (pyannote segmentation, batch-32)
-    chunks = _sliding_chunks(audio)
-    n_win = len(chunks)
-    win_slots = np.empty((n_win, OUT_FRAMES, MAX_SLOTS), np.float32)
-    for i in range(0, n_win, SEG_BATCH):
-        b = np.stack(chunks[i:i + SEG_BATCH])
-        if len(b) < SEG_BATCH:
-            b = np.pad(b, ((0, SEG_BATCH - len(b)), (0, 0)))
-        out = sessions["segmentation"].run(None, {"waveforms": b[:, None, :]})[0]
-        for w in range(len(chunks[i:i + SEG_BATCH])):
-            e = np.exp(out[w] - out[w].max(-1, keepdims=True))
-            e /= e.sum(-1, keepdims=True)
-            win_slots[i + w] = _powerset_to_slots(e[None])[0]
-    fused = _fuse_windows(win_slots, n_win)
+    # 1. speech activity (Silero VAD when available; pyannote segmentation fallback)
     dur = len(audio) / SR
-    regions = _speech_regions(fused, dur)
+    vad = sessions.get("vad")
+    if vad is not None:
+        _reset_silero_vad(vad)
+        regions = _silero_speech_regions(vad.speech_probs(audio), dur)
+    else:
+        chunks = _sliding_chunks(audio)
+        n_win = len(chunks)
+        win_slots = np.empty((n_win, OUT_FRAMES, MAX_SLOTS), np.float32)
+        for i in range(0, n_win, SEG_BATCH):
+            b = np.stack(chunks[i:i + SEG_BATCH])
+            if len(b) < SEG_BATCH:
+                b = np.pad(b, ((0, SEG_BATCH - len(b)), (0, 0)))
+            out = sessions["segmentation"].run(None, {"waveforms": b[:, None, :]})[0]
+            for w in range(len(chunks[i:i + SEG_BATCH])):
+                e = np.exp(out[w] - out[w].max(-1, keepdims=True))
+                e /= e.sum(-1, keepdims=True)
+                win_slots[i + w] = _powerset_to_slots(e[None])[0]
+        fused = _fuse_windows(win_slots, n_win)
+        regions = _speech_regions(fused, dur)
     if not regions:
         return []
 

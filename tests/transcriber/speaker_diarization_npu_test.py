@@ -189,23 +189,58 @@ def test_retired_decoder_files_stay_in_an_overridden_dir(monkeypatch, tmp_path):
 
 
 def test_msdd_speech_regions_pad_and_clamp():
-    # Two bursts get padded by pad_s and clamped to [0, dur]; a tiny blip
-    # whose padded span stays below min_region_s is dropped.
+    # Two bursts get padded by default SPEECH_PAD_S (0.2 s) and clamped to [0, dur];
+    # a sub-threshold burst (0.30 < SPEECH_THRESHOLD 0.4) and a tiny blip whose
+    # padded span stays below min_region_s are dropped.
     fused = np.zeros((300, 3), np.float32)
-    fused[2:20, 0] = 0.25
-    fused[100:115, 1] = 0.30
-    fused[200:202, 0] = 0.25
-    dur = 300 * (speaker_diarization_npu.FRAME_SPAN / speaker_diarization_npu.SR)
+    fused[2:20, 0] = 0.45
+    fused[60:75, 0] = 0.30
+    fused[150:165, 1] = 0.50
+    fused[290:300, 2] = 0.45
+    span = speaker_diarization_npu.FRAME_SPAN / speaker_diarization_npu.SR
+    dur = 300 * span
 
-    regions = speaker_diarization_npu._speech_regions(
-        fused, dur, threshold=0.2, pad_s=0.2, min_region_s=0.45,
-    )
+    regions = speaker_diarization_npu._speech_regions(fused, dur)
+
+    assert len(regions) == 3
+    assert regions[0][0] == 0.0
+    assert regions[0][1] == pytest.approx(20 * span + speaker_diarization_npu.SPEECH_PAD_S)
+    assert regions[1][0] == pytest.approx(150 * span - speaker_diarization_npu.SPEECH_PAD_S)
+    assert regions[1][1] == pytest.approx(165 * span + speaker_diarization_npu.SPEECH_PAD_S)
+    # Tail burst must clamp to dur rather than overshooting by pad_s
+    assert regions[2][1] == pytest.approx(dur)
+    # Without padding, a single-frame burst (< MIN_REGION_S 0.2 s) is dropped
+    assert speaker_diarization_npu._speech_regions(fused[59:63], 4 * span, pad_s=0.0) == []
+    tiny = np.zeros((300, 3), np.float32)
+    tiny[100:103, 0] = 0.50
+    assert speaker_diarization_npu._speech_regions(tiny, dur, pad_s=0.0) == []
+
+
+def test_msdd_silero_speech_regions_hysteresis_pad_and_clamp():
+    # 0.032 s per chunk; 300 chunks = 9.6 s
+    probs = [0.0] * 300
+    # Sub-threshold blip (0.45 < SILERO_ENTER 0.5) is ignored
+    for i in range(10, 20):
+        probs[i] = 0.45
+    # Speech starts at 0.5 -> holds through 0.38 (>= 0.35) -> ends at 0.2
+    for i in range(50, 60):
+        probs[i] = 0.60
+    for i in range(60, 70):
+        probs[i] = 0.38
+    # Short gap (< 0.2 s = ~6 chunks) merges with next burst
+    for i in range(73, 85):
+        probs[i] = 0.65
+    # Tail speech extending to the end clamps at dur
+    for i in range(290, 300):
+        probs[i] = 0.80
+    dur = 9.6
+
+    regions = speaker_diarization_npu._silero_speech_regions(probs, dur)
 
     assert len(regions) == 2
-    assert regions[0][0] == 0.0
-    assert regions[0][1] > regions[0][0]
-    assert regions[1][1] <= dur
-    assert regions[0][1] < regions[1][0]
+    assert regions[0][0] == pytest.approx(50 * 0.032 - speaker_diarization_npu.SPEECH_PAD_S)
+    assert regions[0][1] == pytest.approx(85 * 0.032 + speaker_diarization_npu.SPEECH_PAD_S)
+    assert regions[1][1] == pytest.approx(dur)
 
 
 def test_msdd_subsegments_keep_tails_above_min_duration():
@@ -226,19 +261,25 @@ def test_msdd_subsegments_keep_tails_above_min_duration():
     assert pytest.approx(short[0]) == (2.0, 0.3)
     assert speaker_diarization_npu._subsegments(2.0, 0.04, 0.5, 0.25) == []
 
+    # Tail inside the loop <= MIN_SUBSEGMENT_S (0.05 s) is dropped when shift == window
+    subs_tail = speaker_diarization_npu._subsegments(0.0, 0.54, 0.5, 0.5)
+    assert len(subs_tail) == 1
+    assert pytest.approx(subs_tail[0]) == (0.0, 0.5)
+
 
 def test_msdd_align_multiscale_sequence_picks_nearest_center():
-    coarse_subs = [(0.0, 1.5), (0.75, 1.5)]  # centers 0.75, 1.50
-    base_subs = [(0.0, 0.5), (0.25, 0.5), (1.0, 0.5), (1.25, 0.5)]  # centers 0.25, 0.5, 1.25, 1.5
+    coarse_subs = [(0.0, 1.0), (1.0, 1.0)]  # centers 0.5, 1.5
+    # center 1.0 is an exact tie between 0.5 and 1.5 -> must pick left (index 0)
+    base_subs = [(0.0, 0.5), (0.75, 0.5), (1.25, 0.5)]  # centers 0.25, 1.0, 1.5
     coarse_emb = np.array([[1.0, 0.0], [0.0, 1.0]], np.float32)
-    base_emb = np.eye(4, 2, dtype=np.float32)
+    base_emb = np.eye(3, 2, dtype=np.float32)
 
     seq = speaker_diarization_npu._align_multiscale_sequence(
         [(coarse_subs, coarse_emb), (base_subs, base_emb)]
     )
 
-    assert seq.shape == (4, 2, 2)
-    np.testing.assert_allclose(seq[:, 0], [[1, 0], [1, 0], [0, 1], [0, 1]])
+    assert seq.shape == (3, 2, 2)
+    np.testing.assert_allclose(seq[:, 0], [[1, 0], [1, 0], [0, 1]])
     np.testing.assert_allclose(seq[:, 1], base_emb)
 
 
@@ -278,6 +319,12 @@ def test_msdd_cluster_multiscale_separates_speakers_and_handles_short_clips():
     assert k_exact == 2
     assert set(labels_exact[:45]) != set(labels_exact[45:])
 
+    # Explicit num_speakers != auto k must be honoured
+    _, k_forced = speaker_diarization_npu._cluster_multiscale(
+        [(coarse_subs, coarse_emb), (base_subs, base_emb)], num_speakers=3,
+    )
+    assert k_forced == 3
+
     # Single subsegment: clamps oracle_num_speakers without crashing
     one_sub = [(0.0, 0.3)]
     one_emb = proto_a[None, :]
@@ -286,6 +333,48 @@ def test_msdd_cluster_multiscale_separates_speakers_and_handles_short_clips():
     )
     assert k_one == 1
     assert labels_one.tolist() == [0]
+
+
+def test_msdd_cluster_multiscale_three_speakers_and_longform_chunking(monkeypatch):
+    rng = np.random.default_rng(1)
+    protos = []
+    for idx in range(3):
+        p = np.zeros(192, np.float32)
+        p[idx] = 10.0
+        protos.append(p)
+    base_subs = [
+        (spk * 30.0 + i * 0.25, 0.5) for spk in range(3) for i in range(30)
+    ]
+    coarse_subs = [
+        (spk * 30.0 + i * 0.75, 1.5) for spk in range(3) for i in range(10)
+    ]
+    base_emb = np.stack(
+        [protos[spk] + rng.normal(0, 0.05, 192).astype(np.float32)
+         for spk in range(3) for _ in range(30)]
+    )
+    coarse_emb = np.stack(
+        [protos[spk] for spk in range(3) for _ in range(10)]
+    ).astype(np.float32)
+
+    assert speaker_diarization_npu.MAX_RP_THRESHOLD == 0.25
+    assert speaker_diarization_npu.MAX_SPEAKERS == 8
+
+    labels_auto, k_auto = speaker_diarization_npu._cluster_multiscale(
+        [(coarse_subs, coarse_emb), (base_subs, base_emb)]
+    )
+    assert k_auto == 3
+    assert len({int(labels_auto[0]), int(labels_auto[30]), int(labels_auto[60])}) == 3
+
+    # Force LongFormSpeakerClustering chunked path (90 > 40)
+    monkeypatch.setattr(speaker_diarization_npu, "EMBEDDINGS_PER_CHUNK", 40)
+    monkeypatch.setattr(speaker_diarization_npu, "CHUNK_CLUSTER_COUNT", 12)
+    labels_long, k_long = speaker_diarization_npu._cluster_multiscale(
+        [(coarse_subs, coarse_emb), (base_subs, base_emb)]
+    )
+    assert k_long == 3
+    for spk in range(3):
+        assert len(set(labels_long[spk * 30:(spk + 1) * 30])) == 1
+    assert len({int(labels_long[0]), int(labels_long[30]), int(labels_long[60])}) == 3
 
 
 def test_msdd_speaker_score_is_the_average_over_its_pairs():
@@ -417,3 +506,82 @@ def test_msdd_split_infer_uses_per_window_cluster_references(monkeypatch):
     np.testing.assert_allclose(seen_avgs[0][1, :, :, 0], 0.0)
     np.testing.assert_allclose(seen_avgs[0][1, :, :, 1], proto_1)
     assert [spk for _, _, spk in turns] == [1, 2]
+
+
+def test_msdd_diarize_uses_silero_vad_and_half_window_hop(monkeypatch):
+    # Single 3.0 s speech region across 5 scales (1.5, 1.25, 1.0, 0.75, 0.5)
+    # with hop = s / 2.0 produces 3 + 4 + 5 + 7 + 11 = 30 subsegments
+    # (hop = s would only produce 18). Also verifies Silero VAD resets state
+    # and replaces pyannote segmentation when present in sessions.
+    class FakeVad:
+        def __init__(self):
+            self._state = np.ones((1, 2, 128), np.float32)
+            self._context = np.ones((1, 64), np.float32)
+            self.saw_zeroed_state = False
+
+        def speech_probs(self, audio):
+            self.saw_zeroed_state = (
+                not np.any(self._state) and not np.any(self._context)
+            )
+            # 150 chunks = 4.8 s; speech active in chunks 25..107 (~2.62 s),
+            # padded +/- 0.2 s -> ~3.0 s region
+            probs = [0.0] * 150
+            for i in range(25, 108):
+                probs[i] = 0.9
+            return probs
+
+    seen_embeds = []
+
+    class FakeTitanet:
+        def run(self, _outs, feeds):
+            n = feeds["audio_signal"].shape[0]
+            seen_embeds.append(feeds["audio_signal"].copy())
+            return [np.ones((n, 192), np.float32)]
+
+    class FakeSegShouldNotRun:
+        def run(self, *_a, **_kw):
+            raise AssertionError("pyannote segmentation should not run when Silero VAD is active")
+
+    class FakeDecoder:
+        def predict(self, win_seqs, _avgs):
+            return np.full((len(win_seqs), speaker_diarization_npu.SEQ_T, 2), 0.5, np.float32)
+
+    seen_counts = []
+
+    def fake_cluster(per_scale, num_speakers=None):
+        seen_counts.extend(len(subs) for subs, _ in per_scale)
+        return np.zeros(len(per_scale[-1][0]), int), 1
+
+    monkeypatch.setattr(speaker_diarization_npu, "_cluster_multiscale", fake_cluster)
+
+    vad = FakeVad()
+    audio = np.sin(np.linspace(0, 200, int(4.8 * speaker_diarization_npu.SR), dtype=np.float32))
+    turns = speaker_diarization_npu._diarize_impl(
+        audio,
+        {
+            "vad": vad,
+            "segmentation": FakeSegShouldNotRun(),
+            "titanet": FakeTitanet(),
+            "decoder": FakeDecoder(),
+        },
+    )
+
+    assert vad.saw_zeroed_state
+    # 3.056 s region with hop = s / 2.0 produces [4, 4, 6, 8, 12] = 34 pieces
+    # (hop = s would produce [3, 3, 4, 5, 7] = 22 pieces)
+    assert seen_counts == [4, 4, 6, 8, 12]
+    assert sum(seen_counts) > speaker_diarization_npu.TITANET_BATCH
+    assert len(turns) == 1
+
+
+def test_titanet_features_matches_nemo_filterbank_shape_and_norm():
+    rng = np.random.default_rng(7)
+    wav = rng.standard_normal(speaker_diarization_npu.SR).astype(np.float32) * 0.1
+    feats, seq_len = speaker_diarization_npu._titanet_features(wav)
+
+    assert feats.shape == (speaker_diarization_npu.N_MELS, speaker_diarization_npu.FEAT_T)
+    assert feats.dtype == np.float32
+    assert seq_len == 100
+    # Valid frames are zero-mean per mel bin; padded frames are zero
+    np.testing.assert_allclose(feats[:, :seq_len].mean(axis=1), 0.0, atol=1e-5)
+    np.testing.assert_array_equal(feats[:, seq_len:], 0.0)
