@@ -351,7 +351,7 @@ wheels = [
 
 [[package]]
 name = "buzz-captions"
-version = "1.4.6a2"
+version = "1.4.6a3"
 source = { editable = "." }
 default-groups = ["build", "dev"]
 dependencies = [
