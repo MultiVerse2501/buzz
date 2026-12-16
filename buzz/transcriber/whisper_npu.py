@@ -91,7 +91,7 @@ def _assert_asset_runtime_compatible(model_dir: str) -> None:
     """
     import json
 
-    runtime_floor = (2, 50)  # wheel-bundled QAIRT 2.50.40 (pyproject pin)
+    runtime_floor = (2, 53)  # wheel-bundled QAIRT 2.53.0.261127142438 (pyproject pin)
     try:
         with open(os.path.join(model_dir, "metadata.json"),
                   encoding="utf-8") as f:

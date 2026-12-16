@@ -351,7 +351,7 @@ wheels = [
 
 [[package]]
 name = "buzz-captions"
-version = "1.4.6"
+version = "1.4.6a2"
 source = { editable = "." }
 default-groups = ["build", "dev"]
 dependencies = [
@@ -473,7 +473,7 @@ requires-dist = [
     { name = "onnx", specifier = ">=1.20.0" },
     { name = "onnxruntime", marker = "platform_machine == 'ARM64' and sys_platform == 'win32'", specifier = "==1.27.0" },
     { name = "onnxruntime", marker = "platform_machine != 'ARM64'", specifier = "==1.20.0" },
-    { name = "onnxruntime-qnn", marker = "platform_machine == 'ARM64' and sys_platform == 'win32'", specifier = "==2.6.0" },
+    { name = "onnxruntime-qnn", marker = "platform_machine == 'ARM64' and sys_platform == 'win32'", specifier = "==2.9.0" },
     { name = "openai", specifier = ">=1.14.2,<2" },
     { name = "openai-whisper", marker = "platform_machine != 'ARM64'", specifier = "==20250625" },
     { name = "peft", specifier = ">=0.20.0,<1" },
@@ -2491,7 +2491,7 @@ wheels = [
 
 [[package]]
 name = "onnxruntime-qnn"
-version = "2.6.0"
+version = "2.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "coloredlogs" },
@@ -2503,8 +2503,8 @@ dependencies = [
     { name = "sympy" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/df/53/f4b98a41a1764de81c8fb8faa9a7bf56d3d9325a8ed51f6a1585684d4fbe/onnxruntime_qnn-2.6.0-cp313-cp313-win_amd64.whl", hash = "sha256:8b0776e09f8a3094bd10b6ede8fcbdc491ee9600d6130f20eac672766ff30c72", size = 189668231, upload-time = "2026-09-10T23:55:53.511Z" },
-    { url = "https://files.pythonhosted.org/packages/7a/6e/505abdc727ebc03237e2c4a5cb8ce02b9228aa75af5dc371457d2a6e9196/onnxruntime_qnn-2.6.0-cp313-cp313-win_arm64.whl", hash = "sha256:fb09121dc00f7cf2ef11dccf4b3ee9882e2afb2ddf9a77061e6d75274dc3dd82", size = 59225944, upload-time = "2026-09-10T23:55:30.053Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/da/d41bf0801885e5a756c626773798e922b6d145c58e2e2bf47ef2851520a4/onnxruntime_qnn-2.9.0-cp313-cp313-win_amd64.whl", hash = "sha256:a071c218aac11d565739620ba48936cdc05751e21bdcb19a9db82bd457d7623d", size = 204493874, upload-time = "2026-12-10T03:56:32.727Z" },
+    { url = "https://files.pythonhosted.org/packages/28/e6/e4b4be576d321cb1729246a1ad7edafa664f7fa23bd4acbae59b9e7fc682/onnxruntime_qnn-2.9.0-cp313-cp313-win_arm64.whl", hash = "sha256:ebe4afcf9c803dd3f2d4c14c3e4a6ae8894144e5d8afa20ae94290e6b8cc142b", size = 65043497, upload-time = "2026-12-10T03:55:55.027Z" },
 ]
 
 [[package]]
