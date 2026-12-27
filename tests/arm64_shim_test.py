@@ -131,10 +131,24 @@ class TestRestoredFeatures:
 
         assert demucs_api.Separator is not None
 
-    def test_buzz_file_transcriber_sees_stable_whisper(self):
-        from buzz.transcriber import whisper_file_transcriber
+    def test_file_transcriber_guards_lazy_engine_imports(self):
+        # The file transcriber imports each engine's libraries per job. Where
+        # a dependency has no wheel here (ctranslate2, tiktoken), that import
+        # must surface as the clear "engine unavailable" error rather than a
+        # bare ModuleNotFoundError.
+        from buzz.model_loader import ModelType
+        from buzz.transcriber.whisper_file_transcriber import (
+            WhisperFileTranscriber,
+            _import_engine_library,
+        )
 
-        assert whisper_file_transcriber.stable_whisper is not None
+        with pytest.raises(ImportError, match="ctranslate2 does not provide wheels"):
+            WhisperFileTranscriber._import_engine_libraries(ModelType.FASTER_WHISPER)
+        with pytest.raises(ImportError, match="tiktoken does not provide wheels"):
+            WhisperFileTranscriber._import_engine_libraries(ModelType.WHISPER)
+        # stable-ts itself imports through the torchaudio shim; only
+        # openai-whisper (tiktoken) is gated.
+        _import_engine_library("stable_whisper", "Whisper (OpenAI)", "torchaudio")
 
     def test_transformers_sees_torchaudio(self):
         import transformers

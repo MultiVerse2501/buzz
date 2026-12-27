@@ -77,11 +77,9 @@ def format_record_status_text(record: QSqlRecord) -> str:
                     elapsed_s = elapsed.total_seconds()
                     if elapsed_s > 2:
                         remaining_s = (1 - progress) * elapsed_s / progress
-                        # format seconds into human-readable string
-                        if remaining_s >= 60:
-                            eta_str = f"{int(remaining_s // 60)}m {int(remaining_s % 60)}s"
-                        else:
-                            eta_str = f"{int(remaining_s)}s"
+                        eta_str = TranscriptionTasksTableWidget.format_timedelta(
+                            timedelta(seconds=remaining_s)
+                        )
                         return f"{in_progress_label} ({progress:.0%}) — ETA: {eta_str}"
                 except (ValueError, OSError):
                     pass
@@ -641,7 +639,10 @@ class TranscriptionTasksTableWidget(QTableView):
 
     @staticmethod
     def format_timedelta(delta: timedelta):
-        mm, ss = divmod(delta.seconds, 60)
+        # total_seconds() counts whole days, which delta.seconds leaves out.
+        # Start and end times are naive local times, so a clock change (DST)
+        # can put the end before the start; show 0s rather than a negative time.
+        mm, ss = divmod(max(0, int(delta.total_seconds())), 60)
         result = f"{ss}s"
         if mm == 0:
             return result
@@ -734,7 +735,6 @@ class TranscriptionTasksTableWidget(QTableView):
 
         for transcription in restartable:
             try:
-                self.transcription_service.reset_transcription_for_restart(UUID(transcription.id))
                 self._restart_transcription_task(transcription)
             except Exception as e:
                 from PyQt6.QtWidgets import QMessageBox
@@ -774,7 +774,9 @@ class TranscriptionTasksTableWidget(QTableView):
             model=TranscriptionModel(
                 model_type=ModelType(transcription.model_type) if transcription.model_type else ModelType.WHISPER,
                 whisper_model_size=whisper_model_size,
-                hugging_face_model_id=transcription.hugging_face_model_id
+                hugging_face_model_id=transcription.hugging_face_model_id,
+                plugin_engine_id=transcription.plugin_engine_id,
+                plugin_model_id=transcription.plugin_model_id,
             ),
             # SQLite returns these BOOLEAN columns as 1 or 0
             word_level_timings=transcription.word_level_timings == 1,
@@ -783,7 +785,8 @@ class TranscriptionTasksTableWidget(QTableView):
             openai_access_token="",  # Not stored in database, use default
             enable_llm_translation=False,  # Not stored in database, use default
             llm_prompt="",  # Not stored in database, use default
-            llm_model=""  # Not stored in database, use default
+            llm_model="",  # Not stored in database, use default
+            plugin_options=_load_plugin_options(transcription.plugin_options),
         )
         
         # Recreate the file transcription options
@@ -800,6 +803,22 @@ class TranscriptionTasksTableWidget(QTableView):
             output_formats=output_formats
         )
         
+        if (
+            transcription_options.model.model_type == ModelType.PLUGIN
+            and not transcription_options.model.is_available()
+        ):
+            from PyQt6.QtWidgets import QMessageBox
+            from buzz.plugins import engines
+
+            QMessageBox.warning(
+                self,
+                _("Error"),
+                engines.engine_unavailable_message(
+                    transcription_options.model.plugin_engine_id
+                ),
+            )
+            return
+
         # Get the model path from the transcription options
         model_path = transcription_options.model.get_local_model_path()
         if model_path is None:
@@ -818,6 +837,7 @@ class TranscriptionTasksTableWidget(QTableView):
             return
         
         # Create the new task
+        transcription_id = UUID(transcription.id)
         task = FileTranscriptionTask(
             transcription_options=transcription_options,
             file_transcription_options=file_transcription_options,
@@ -826,7 +846,7 @@ class TranscriptionTasksTableWidget(QTableView):
             url=transcription.url if transcription.url else None,
             output_directory=transcription.output_folder if transcription.output_folder else None,
             source=FileTranscriptionTask.Source(transcription.source) if transcription.source else FileTranscriptionTask.Source.FILE_IMPORT,
-            uid=UUID(transcription.id)
+            uid=transcription_id
         )
         
         # Add the task to the queue worker
@@ -836,8 +856,11 @@ class TranscriptionTasksTableWidget(QTableView):
         while main_window and not hasattr(main_window, 'transcriber_worker'):
             main_window = main_window.parent()
         
-        if main_window and hasattr(main_window, 'transcriber_worker'):
-            main_window.transcriber_worker.add_task(task)
+        worker = getattr(main_window, "transcriber_worker", None)
+        add_task = getattr(worker, "add_task", None)
+        if callable(add_task):
+            self.transcription_service.reset_transcription_for_restart(transcription_id)
+            add_task(task)
         else:
             # Fallback: show error if we can't find the transcriber worker
             from PyQt6.QtWidgets import QMessageBox
@@ -846,3 +869,16 @@ class TranscriptionTasksTableWidget(QTableView):
                 _("Error"), 
                 _("Could not restart transcription: transcriber worker not found.")
             )
+
+
+def _load_plugin_options(raw) -> dict:
+    """Parse the plugin engine options saved with a transcription."""
+    import json
+
+    if not raw:
+        return {}
+    try:
+        options = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return options if isinstance(options, dict) else {}

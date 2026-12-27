@@ -744,7 +744,11 @@ class TestNpuFallback:
         monkeypatch.setattr(
             "buzz.transcriber.whisper_npu.WhisperNpu.transcribe",
             staticmethod(failing_npu))
-        monkeypatch.setattr(wft.WhisperCpp, "transcribe", staticmethod(fake_whisper_cpp))
+        # The fallback imports WhisperCpp lazily (upstream's lazy engine
+        # imports), so patch it where it lives.
+        from buzz.transcriber import whisper_cpp
+
+        monkeypatch.setattr(whisper_cpp.WhisperCpp, "transcribe", staticmethod(fake_whisper_cpp))
         monkeypatch.setattr(
             wft.WhisperFileTranscriber, "_whisper_cpp_fallback_model_path",
             staticmethod(lambda: "/models/ggml-base.bin"))

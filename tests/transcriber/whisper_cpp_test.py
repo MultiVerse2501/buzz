@@ -1,4 +1,5 @@
-from unittest.mock import patch, MagicMock, mock_open
+from unittest.mock import patch, MagicMock
+import io
 import json
 import os
 import subprocess
@@ -23,6 +24,18 @@ from tests.model_loader import get_model_path
 def _whisper_env_source() -> dict:
     # On Windows _whisper_env() copies the app_env snapshot, not os.environ
     return whisper_cpp.app_env if sys.platform == "win32" else os.environ
+
+
+def mock_json_output(content: bytes):
+    """Serve ``content`` as whisper-cli's JSON file. It is read as text to parse
+    it, and as bytes to keep it as metadata."""
+
+    def fake_open(_path, mode="r", encoding=None, **_kwargs):
+        if "b" in mode:
+            return io.BytesIO(content)
+        return io.StringIO(content.decode(encoding))
+
+    return patch("builtins.open", side_effect=fake_open)
 
 
 class TestWhisperCpp:
@@ -337,7 +350,7 @@ class TestWhisperCpp:
 
         with patch("buzz.transcriber.whisper_cpp.subprocess.Popen", return_value=mock_process):
             with patch("buzz.transcriber.whisper_cpp.os.path.exists", return_value=True):
-                with patch("builtins.open", mock_open(read_data=json_bytes.decode("latin-1"))):
+                with mock_json_output(json_bytes):
                     segments = WhisperCpp.transcribe(task=task)
 
         # Should have 2 segments: 新 and 闻 (each character separate)
@@ -351,6 +364,129 @@ class TestWhisperCpp:
         # 闻 spans from token at 200 to token ending at 400
         assert segments[1].start == 200
         assert segments[1].end == 400
+
+    def test_transcribe_word_level_timestamps_uses_detected_language(self):
+        """With language detection, the language whisper-cli detected decides
+        how tokens are grouped, as "auto" is not a non-space language."""
+        mock_json_data = {
+            "result": {"language": "zh"},
+            "transcription": [
+                {
+                    "offsets": {"from": 0, "to": 1310},
+                    "text": "",
+                    "tokens": [
+                        {"text": "[_BEG_]", "offsets": {"from": 0, "to": 0}},
+                        {"text": "今天", "offsets": {"from": 210, "to": 500}},
+                        {"text": "天", "offsets": {"from": 500, "to": 730}},
+                        {"text": "氣", "offsets": {"from": 760, "to": 1000}},
+                        {"text": "很好", "offsets": {"from": 1000, "to": 1310}},
+                    ],
+                }
+            ],
+        }
+        json_bytes = json.dumps(mock_json_data, ensure_ascii=False).encode("utf-8")
+
+        transcription_options = TranscriptionOptions(
+            language=None,
+            task=Task.TRANSCRIBE,
+            word_level_timings=True,
+            model=TranscriptionModel(
+                model_type=ModelType.WHISPER_CPP,
+                whisper_model_size=WhisperModelSize.TINY,
+            ),
+        )
+
+        task = FileTranscriptionTask(
+            transcription_options=transcription_options,
+            file_transcription_options=FileTranscriptionOptions(),
+            model_path="/fake/model/path",
+            file_path="/fake/audio.wav",
+        )
+
+        mock_process = MagicMock()
+        mock_process.stderr.readline.side_effect = [""]
+        mock_process.wait.return_value = None
+        mock_process.returncode = 0
+
+        with patch("buzz.transcriber.whisper_cpp.subprocess.Popen", return_value=mock_process):
+            with patch("buzz.transcriber.whisper_cpp.os.path.exists", return_value=False):
+                with mock_json_output(json_bytes):
+                    segments = WhisperCpp.transcribe(task=task)
+
+        assert [segment.text for segment in segments] == ["今", "天", "天", "氣", "很", "好"]
+
+    @pytest.mark.parametrize("language", [None, "zh"])
+    def test_translate_word_level_timestamps_keeps_english_words(self, language):
+        """whisper-cli reports the source language even when translating, but
+        the translated text is English, so tokens are grouped into words."""
+        mock_json_data = {
+            "result": {"language": "zh"},
+            "transcription": [
+                {
+                    "offsets": {"from": 0, "to": 1000},
+                    "text": " The weather is nice.",
+                    "tokens": [
+                        {"text": "[_BEG_]", "offsets": {"from": 0, "to": 0}},
+                        {"text": " The", "offsets": {"from": 0, "to": 200}},
+                        {"text": " weather", "offsets": {"from": 200, "to": 500}},
+                        {"text": " is", "offsets": {"from": 500, "to": 700}},
+                        {"text": " nice", "offsets": {"from": 700, "to": 900}},
+                        {"text": ".", "offsets": {"from": 900, "to": 1000}},
+                    ],
+                }
+            ],
+        }
+        json_bytes = json.dumps(mock_json_data).encode("utf-8")
+
+        transcription_options = TranscriptionOptions(
+            language=language,
+            task=Task.TRANSLATE,
+            word_level_timings=True,
+            model=TranscriptionModel(
+                model_type=ModelType.WHISPER_CPP,
+                whisper_model_size=WhisperModelSize.TINY,
+            ),
+        )
+
+        task = FileTranscriptionTask(
+            transcription_options=transcription_options,
+            file_transcription_options=FileTranscriptionOptions(),
+            model_path="/fake/model/path",
+            file_path="/fake/audio.wav",
+        )
+
+        mock_process = MagicMock()
+        mock_process.stderr.readline.side_effect = [""]
+        mock_process.wait.return_value = None
+        mock_process.returncode = 0
+
+        with patch("buzz.transcriber.whisper_cpp.subprocess.Popen", return_value=mock_process):
+            with patch("buzz.transcriber.whisper_cpp.os.path.exists", return_value=False):
+                with mock_json_output(json_bytes):
+                    segments = WhisperCpp.transcribe(task=task)
+
+        assert [segment.text for segment in segments] == ["The", "weather", "is", "nice."]
+
+    def test_cantonese_word_level_timestamps_split_into_characters(self):
+        """Cantonese is written without spaces between words, like Mandarin."""
+        result = {
+            "transcription": [
+                {
+                    "offsets": {"from": 0, "to": 1000},
+                    "text": "",
+                    "tokens": [
+                        {"text": "[_BEG_]", "offsets": {"from": 0, "to": 0}},
+                        {"text": "今日", "offsets": {"from": 0, "to": 500}},
+                        {"text": "好熱", "offsets": {"from": 500, "to": 1000}},
+                    ],
+                }
+            ],
+        }
+        result = json.loads(json.dumps(result, ensure_ascii=False).encode("utf-8").decode("latin-1"))
+
+        segments = WhisperCpp._parse_word_level_timings(result, "yue", False)
+
+        assert [segment.text for segment in segments] == ["今", "日", "好", "熱"]
 
     def test_transcribe_chinese_mixed_complete_and_split_chars(self):
         """Test a mix of complete and split Chinese characters."""
@@ -421,7 +557,7 @@ class TestWhisperCpp:
 
         with patch("buzz.transcriber.whisper_cpp.subprocess.Popen", return_value=mock_process):
             with patch("buzz.transcriber.whisper_cpp.os.path.exists", return_value=True):
-                with patch("builtins.open", mock_open(read_data=json_bytes.decode("latin-1"))):
+                with mock_json_output(json_bytes):
                     segments = WhisperCpp.transcribe(task=task)
 
         # Should have 3 segments: 大, 家, 好
@@ -467,7 +603,7 @@ class TestWhisperCpp:
 
         with patch("buzz.transcriber.whisper_cpp.subprocess.Popen", return_value=mock_process):
             with patch("buzz.transcriber.whisper_cpp.os.path.exists", return_value=vad_enabled):
-                with patch("builtins.open", mock_open(read_data=json_bytes.decode("latin-1"))):
+                with mock_json_output(json_bytes):
                     return WhisperCpp.transcribe(task=task)
 
     def test_vad_remaps_word_offsets_to_original_time(self):
