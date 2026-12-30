@@ -281,6 +281,12 @@ _ENGINE_ITEM_RULES = (
     ("tests/transcriber/whisper_file_transcriber_test.py::TestWhisperFileTranscriber::test_transcribe_from_file", ("whisper", "faster_whisper")),
     ("tests/transcriber/whisper_file_transcriber_test.py::TestWhisperFileTranscriber::test_transcribe_from_url", ("whisper", "faster_whisper")),
     ("tests/transcriber/whisper_file_transcriber_test.py::TestWhisperFileTranscriber::test_transcribe_from_folder_watch_source", ("whisper", "faster_whisper")),
+    # Word spacing for languages written without spaces: one test is
+    # parametrized over four engines and another fixes Faster Whisper. The
+    # parameters of the engines that are installed still run.
+    ("tests/detected_language_spacing_test.py::test_spaces_in_a_language_without_them_are_kept[ModelType.FASTER_WHISPER-", ("faster_whisper",)),
+    ("tests/detected_language_spacing_test.py::test_spaces_in_a_language_without_them_are_kept[ModelType.WHISPER-", ("whisper",)),
+    ("tests/detected_language_spacing_test.py::test_resizers_keep_punctuation_on_its_line", ("faster_whisper",)),
     # Main-window task-running tests drive real transcriptions through the
     # worker with an explicit OpenAI Whisper model (engine wheels absent ->
     # task errors before any row status the tests wait for; on this machine
